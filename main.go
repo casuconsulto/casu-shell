@@ -697,6 +697,7 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 	}
 	class := classify(cmd)
 	start := time.Now()
+	sh.fireHook("exec.pre", class, strings.Join(cmd.args, " "), 0)
 	if sh.table != nil {
 		if cls, ok := sh.table.Classes[class]; ok && cls.StateChanging {
 			sh.surfaceConventions(class)
@@ -717,6 +718,7 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 		fmt.Fprintln(sh.stderr, ps4+strings.Join(cmd.args, " "))
 	}
 	out, code := sh.execCmd(cmd, in)
+	sh.fireHook("exec.post", class, strings.Join(cmd.args, " "), code)
 	if code == 0 && isOrientRun(cmd.args) {
 		markOrientRun()
 	}
