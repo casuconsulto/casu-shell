@@ -988,6 +988,9 @@ func needsInput(src string) bool {
 func (sh *shell) runInteractive(in io.Reader, promptOut io.Writer) int {
 	sh.interactive = true
 	sh.ensureInit()
+	// opt-in test flag: launch banner on stdout before the first
+	// prompt (launch.go); default off, stdout stays clean
+	sh.maybeLaunchBanner()
 	// interactive shell survives ctrl-c; foreground children get it
 	// via the tty process group. a user INT trap overrides.
 	sh.installSignalDispatch(syscall.SIGINT)

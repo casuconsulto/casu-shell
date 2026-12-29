@@ -604,12 +604,13 @@ type shell struct {
 	pendingStdin string
 	lastReadSrc  string
 	// last completed command, for friction entries (friction.go)
-	lastCmd      string
-	lastClass    string
-	lastCmdExit  int
-	orientShown  bool
-	orientInject bool // non-interactive entry: prompt into stdout
-	xtrace       bool
+	lastCmd           string
+	lastClass         string
+	lastCmdExit       int
+	orientShown       bool
+	orientInject      bool // non-interactive entry: prompt into stdout
+	launchBannerShown bool // CASU_SHELL_LAUNCH_STDOUT banner printed
+	xtrace            bool
 }
 
 func (sh *shell) ensureInit() {
@@ -1181,6 +1182,9 @@ func main() {
 			// command's buffered stdout until casu orient runs
 			// (orient.go) — stdout is what agent harnesses surface.
 			sh.orientInject = true
+			// opt-in test flag: launch banner on stdout before
+			// the command runs, empty command included (launch.go)
+			sh.maybeLaunchBanner()
 			os.Exit(sh.finish(sh.runLine(args[1])))
 		case a == "-l" || a == "--login":
 			login = true
@@ -1233,6 +1237,7 @@ func main() {
 						sh.positional = rest[1:]
 					}
 					sh.orientInject = true
+					sh.maybeLaunchBanner()
 					os.Exit(sh.finish(sh.runLine(cmdStr)))
 				default:
 					consumed = false

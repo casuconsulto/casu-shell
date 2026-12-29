@@ -33,6 +33,8 @@ install/doctor.sh      # binary/shells/passwd + -c cleanliness + refusal checks 
 install/rollback.sh    # restore /bin/bash login shell (binary + shells entry kept)
 ```
 
+orient prompt: repeats each new shell until `casu orient` runs that day (marker on run, never on show; trivial commands neither trigger nor consume). interactive = stderr before first non-trivial command; non-interactive = injected into first non-trivial command's buffered stdout (json gets an `orient_prompt` envelope field). `CASU_SHELL_ORIENT=0` dismisses. test flag `CASU_SHELL_LAUNCH_STDOUT=1`: launch banner on stdout at session start (interactive + `-c`, empty command included), suppressing the duplicate orient prompt that session; default off.
+
 ## dogfood
 
 friction log `DOGFOOD.md`, discipline in its header. in-shell:
