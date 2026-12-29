@@ -32,3 +32,12 @@ install/reinstall.sh   # idempotent: static build -> ~/.local/bin/casu-shell, /e
 install/doctor.sh      # binary/shells/passwd + -c cleanliness + refusal checks (also: casu-shell --doctor)
 install/rollback.sh    # restore /bin/bash login shell (binary + shells entry kept)
 ```
+
+## dogfood
+
+friction log `DOGFOOD.md`, discipline in its header. in-shell:
+`friction <note...>` appends timestamped entry with last-command
+context; `friction list [--limit n]|count|review` reads it back
+(structured objects, pipeline-ready). log path override
+`CASU_SHELL_DOGFOOD`. casu side: `casu friction list|count|review`,
+counts + weekly review-due in doctor/dashboard.

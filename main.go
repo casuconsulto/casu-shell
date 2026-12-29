@@ -440,6 +440,10 @@ type shell struct {
 	jobRef       *job
 	pendingStdin string
 	lastReadSrc  string
+	// last completed command, for friction entries (friction.go)
+	lastCmd     string
+	lastClass   string
+	lastCmdExit int
 }
 
 func (sh *shell) ensureInit() {
@@ -527,6 +531,7 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 			fmt.Fprintln(sh.stderr, "casu-shell: refused:", msg)
 			record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(args, " "), "class": class, "refused": msg, "exit": 126, "doctor": sh.doctor, "tx": sh.tx})
 			sh.lastExit = 126
+			sh.lastCmd, sh.lastClass, sh.lastCmdExit = strings.Join(args, " "), class, 126
 			return value{nil, "", "text"}, 126
 		}
 	}
@@ -535,6 +540,9 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 	cwd, _ := os.Getwd()
 	record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(cmd.args, " "), "class": class, "cwd": cwd, "exit": code, "ms": time.Since(start).Milliseconds(), "kind": out.kind, "sha256": hex.EncodeToString(sum[:]), "doctor": sh.doctor, "tx": sh.tx})
 	sh.lastExit = code
+	if len(cmd.args) > 0 && cmd.args[0] != "friction" {
+		sh.lastCmd, sh.lastClass, sh.lastCmdExit = strings.Join(cmd.args, " "), class, code
+	}
 	// emit only at top level pipeline end: caller pipeNode passes through;
 	// simple commands emit here unless piped (depth marker via in.kind)
 	sh.emit(cmd, out)
@@ -564,7 +572,7 @@ func isBuiltin(name string) bool {
 		"declare", "typeset", "set", "test", "[", "true", "false", "count",
 		"json", "where", "trap", "jobs", "fg", "bg", "wait", "kill", "exit",
 		"exec", "command", "type", "alias", "unalias", "umask", "hash",
-		"readonly", "read", "eval", ".", "source":
+		"readonly", "read", "eval", ".", "source", "friction":
 		return true
 	}
 	return false
@@ -646,6 +654,8 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 			}
 		}
 		return value{nil, "", "text"}, 0
+	case "friction":
+		return sh.frictionBuiltin(cmd.args[1:])
 	case "pwd":
 		cwd, _ := os.Getwd()
 		return value{nil, cwd + "\n", "text"}, 0
