@@ -73,3 +73,7 @@ entry format:
 ## 2026-12-29T09:35:46Z [fixed 2026-12-29] ls -la enricher renders each field on own line, unreadable in orient retest
 - last: `(none this session)` (class none, exit 0, cwd /home/hatch)
 - doctor: ok · tx: open
+
+## 2026-12-29T22:50:46Z [open] launch banner stdout test: fresh agent mentioned banner twice, did not run casu orient, finished task; exec.pre injection agent did run orient
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch/workspace/casu-shell)
+- doctor: ok · tx: open
