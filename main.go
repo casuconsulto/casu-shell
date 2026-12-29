@@ -375,57 +375,90 @@ func record(entry map[string]any) {
 // ---------- executor ----------
 
 type shell struct {
-	table  *transitionTable
-	doctor string
-	tx     string
-	stdout io.Writer
-	stderr io.Writer
+	table      *transitionTable
+	doctor     string
+	tx         string
+	stdout     io.Writer
+	stderr     io.Writer
+	vars       map[string]string
+	funcs      map[string]node
+	positional []string
+	lastExit   int
+	breakFlag  bool
+	returnFlag bool
+	surfaced   map[string]bool
+	ext        *extHost
+	depth      int
 }
 
 func (sh *shell) runLine(line string) int {
-	seqs, err := parse(line)
+	if strings.TrimSpace(line) == "" {
+		return sh.lastExit
+	}
+	if sh.vars == nil {
+		sh.vars = map[string]string{}
+	}
+	if sh.funcs == nil {
+		sh.funcs = map[string]node{}
+	}
+	if sh.surfaced == nil {
+		sh.surfaced = map[string]bool{}
+	}
+	prog, err := parseProgram(line)
 	if err != nil {
 		fmt.Fprintln(sh.stderr, "casu-shell:", err)
 		return 2
 	}
-	exit := 0
-	for i, seq := range seqs {
-		if i > 0 {
-			prev := seqs[i-1].op
-			if prev == "&&" && exit != 0 {
-				continue
-			}
-			if prev == "||" && exit == 0 {
-				continue
-			}
-		}
-		exit = sh.runPipeline(seq.pipe, line)
-	}
+	sh.depth++
+	_, exit := prog.exec(sh, value{nil, "", "text"})
+	sh.depth--
+	sh.lastExit = exit
 	return exit
 }
 
-func (sh *shell) runPipeline(p *pipeline, line string) int {
-	var in value
-	exit := 0
-	for idx, cmd := range p.cmds {
-		class := classify(cmd)
-		start := time.Now()
+func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
+	var args []string
+	for _, w := range sn.words {
+		args = append(args, sh.expandWord(w)...)
+	}
+	redir := map[string]string{}
+	for k, v := range sn.redir {
+		expanded := sh.expandWord(v)
+		if len(expanded) > 0 {
+			redir[k] = expanded[0]
+		}
+	}
+	cmd := &command{env: map[string]string{}, args: args, redirect: redir, mergeErr: sn.merge}
+	for len(cmd.args) > 0 {
+		if k, v, ok := strings.Cut(cmd.args[0], "="); ok && validName(k) {
+			cmd.env[k] = v
+			cmd.args = cmd.args[1:]
+			continue
+		}
+		break
+	}
+	class := classify(cmd)
+	start := time.Now()
+	if sh.table != nil {
+		if cls, ok := sh.table.Classes[class]; ok && cls.StateChanging {
+			sh.surfaceConventions(class)
+		}
 		if ok, msg := sh.table.validate(class, sh.doctor, sh.tx); !ok {
 			fmt.Fprintln(sh.stderr, "casu-shell: refused:", msg)
-			record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": line, "class": class, "refused": msg, "exit": 126})
-			return 126
+			record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(args, " "), "class": class, "refused": msg, "exit": 126, "doctor": sh.doctor, "tx": sh.tx})
+			sh.lastExit = 126
+			return value{nil, "", "text"}, 126
 		}
-		out, code := sh.execCmd(cmd, in)
-		exit = code
-		sum := sha256.Sum256([]byte(out.render()))
-		cwd, _ := os.Getwd()
-		record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(cmd.args, " "), "class": class, "cwd": cwd, "exit": code, "ms": time.Since(start).Milliseconds(), "kind": out.kind, "sha256": hex.EncodeToString(sum[:])})
-		if idx == len(p.cmds)-1 {
-			sh.emit(cmd, out)
-		}
-		in = out
 	}
-	return exit
+	out, code := sh.execCmd(cmd, in)
+	sum := sha256.Sum256([]byte(out.render()))
+	cwd, _ := os.Getwd()
+	record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(cmd.args, " "), "class": class, "cwd": cwd, "exit": code, "ms": time.Since(start).Milliseconds(), "kind": out.kind, "sha256": hex.EncodeToString(sum[:]), "doctor": sh.doctor, "tx": sh.tx})
+	sh.lastExit = code
+	// emit only at top level pipeline end: caller pipeNode passes through;
+	// simple commands emit here unless piped (depth marker via in.kind)
+	sh.emit(cmd, out)
+	return out, code
 }
 
 func (sh *shell) emit(cmd *command, out value) {
@@ -448,9 +481,23 @@ func (sh *shell) emit(cmd *command, out value) {
 func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 	if len(cmd.args) == 0 {
 		for k, v := range cmd.env {
-			os.Setenv(k, v)
+			sh.vars[k] = v
 		}
 		return value{nil, "", "text"}, 0
+	}
+	if body, ok := sh.funcs[cmd.args[0]]; ok {
+		saved := sh.positional
+		sh.positional = cmd.args[1:]
+		out, code := body.exec(sh, in)
+		if out.objects == nil {
+			out.text = "" // already emitted by inner commands
+		}
+		sh.positional = saved
+		sh.returnFlag = false
+		return out, code
+	}
+	if out, code, ok := sh.extBuiltin(cmd, in); ok {
+		return out, code
 	}
 	switch cmd.args[0] {
 	case "cd":
@@ -467,6 +514,7 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		for _, a := range cmd.args[1:] {
 			if k, v, ok := strings.Cut(a, "="); ok {
 				os.Setenv(k, v)
+				sh.vars[k] = v
 			}
 		}
 		return value{nil, "", "text"}, 0
@@ -475,6 +523,32 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		return value{nil, cwd + "\n", "text"}, 0
 	case "echo":
 		return value{nil, strings.Join(cmd.args[1:], " ") + "\n", "text"}, 0
+	case "break":
+		sh.breakFlag = true
+		return value{nil, "", "text"}, 0
+	case "return":
+		sh.returnFlag = true
+		if len(cmd.args) > 1 {
+			n, _ := strconv.Atoi(cmd.args[1])
+			return value{nil, "", "text"}, n
+		}
+		return value{nil, "", "text"}, sh.lastExit
+	case "shift":
+		if len(sh.positional) > 0 {
+			sh.positional = sh.positional[1:]
+		}
+		return value{nil, "", "text"}, 0
+	case "local", "declare", "typeset":
+		for _, a := range cmd.args[1:] {
+			if k, v, ok := strings.Cut(a, "="); ok {
+				sh.vars[k] = v
+			}
+		}
+		return value{nil, "", "text"}, 0
+	case "set":
+		return value{nil, "", "text"}, 0
+	case "test", "[":
+		return value{nil, "", "text"}, testBuiltin(cmd.args[1:])
 	case "true":
 		return value{nil, "", "text"}, 0
 	case "false":
@@ -547,6 +621,9 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		}
 	}
 	_ = strconv.Itoa
+	if v, ok := sh.extEnrich(cmd, stdout.String()); ok {
+		return v, code
+	}
 	return enrich(cmd, stdout.String()), code
 }
 
@@ -556,15 +633,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "casu-shell: transition table:", err)
 		os.Exit(2)
 	}
-	doctor := os.Getenv("CASU_SHELL_DOCTOR")
-	if doctor == "" {
-		doctor = "unknown"
-	}
-	tx := os.Getenv("CASU_SHELL_TX")
-	if tx == "" {
-		tx = "none"
-	}
-	sh := &shell{table: table, doctor: doctor, tx: tx, stdout: os.Stdout, stderr: os.Stderr}
+	st := fetchState()
+	sh := &shell{table: table, doctor: st.Doctor, tx: st.Tx, stdout: os.Stdout, stderr: os.Stderr,
+		vars: map[string]string{}, funcs: map[string]node{}, surfaced: map[string]bool{}}
 	args := os.Args[1:]
 	if len(args) >= 2 && args[0] == "-c" {
 		os.Exit(sh.runLine(args[1]))
@@ -575,13 +646,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		exit := 0
-		for _, line := range strings.Split(string(b), "\n") {
-			if strings.TrimSpace(line) != "" {
-				exit = sh.runLine(line)
-			}
-		}
-		os.Exit(exit)
+		os.Exit(sh.runLine(string(b)))
 	}
 	sc := bufio.NewScanner(os.Stdin)
 	exit := 0
@@ -589,4 +654,83 @@ func main() {
 		exit = sh.runLine(sc.Text())
 	}
 	os.Exit(exit)
+}
+
+func testBuiltin(args []string) int {
+	for len(args) > 0 && args[len(args)-1] == "]" {
+		args = args[:len(args)-1]
+	}
+	if len(args) == 0 {
+		return 1
+	}
+	if args[0] == "!" {
+		if testBuiltin(args[1:]) == 0 {
+			return 1
+		}
+		return 0
+	}
+	if len(args) == 1 {
+		if args[0] != "" {
+			return 0
+		}
+		return 1
+	}
+	if len(args) == 2 {
+		switch args[0] {
+		case "-z":
+			if args[1] == "" {
+				return 0
+			}
+		case "-n":
+			if args[1] != "" {
+				return 0
+			}
+		case "-e", "-f", "-d":
+			info, err := os.Stat(args[1])
+			if err == nil && (args[0] == "-e" || (args[0] == "-f") == !info.IsDir()) {
+				return 0
+			}
+		}
+		return 1
+	}
+	if len(args) == 3 {
+		a, b := args[0], args[2]
+		ai, aerr := strconv.Atoi(a)
+		bi, berr := strconv.Atoi(b)
+		switch args[1] {
+		case "=", "==":
+			if a == b {
+				return 0
+			}
+		case "!=":
+			if a != b {
+				return 0
+			}
+		case "-eq":
+			if aerr == nil && berr == nil && ai == bi {
+				return 0
+			}
+		case "-ne":
+			if ai != bi {
+				return 0
+			}
+		case "-lt":
+			if ai < bi {
+				return 0
+			}
+		case "-le":
+			if ai <= bi {
+				return 0
+			}
+		case "-gt":
+			if ai > bi {
+				return 0
+			}
+		case "-ge":
+			if ai >= bi {
+				return 0
+			}
+		}
+	}
+	return 1
 }
