@@ -10,6 +10,11 @@ import (
 	"time"
 )
 
+// orient injection = lifecycle binding global.orient-inject:
+// exec.pre + condition orient.not-received + action inject-stdout
+// (spec tx-lifecycle canonical example). this file is the
+// inject-stdout action adapter + orient.not-received predicate;
+// conventions surfacing is global.conventions-surface, same shape.
 // orient prompt (oz 2026-12-29): any new casu-shell instance, before
 // the first command, prompts to run casu orient first. the prompt
 // repeats in every new instance until casu orient actually runs that
@@ -118,6 +123,8 @@ func (sh *shell) recordOrientPrompt(mode string) {
 	record(map[string]any{"ts": time.Now().Format(time.RFC3339),
 		"cmd": "casu orient (prompt)", "class": "orient-prompt",
 		"mode": mode, "verdict": "valid", "exit": 0,
+		"binding": "global.orient-inject", "hook": "exec.pre",
+		"condition": "orient.not-received", "action": "inject-stdout",
 		"doctor": sh.doctor, "tx": sh.tx})
 }
 

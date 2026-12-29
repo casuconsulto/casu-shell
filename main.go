@@ -718,7 +718,7 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 		fmt.Fprintln(sh.stderr, ps4+strings.Join(cmd.args, " "))
 	}
 	out, code := sh.execCmd(cmd, in)
-	sh.fireHook("exec.post", class, strings.Join(cmd.args, " "), code)
+	sh.fireHookArgs("exec.post", class, strings.Join(cmd.args, " "), code, cmd.args, cmd.redirect)
 	if code == 0 && isOrientRun(cmd.args) {
 		markOrientRun()
 	}
