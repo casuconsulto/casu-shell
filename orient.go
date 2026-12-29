@@ -148,6 +148,11 @@ func injectOrientOutput(out string) string {
 	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
 		var parsed any
 		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			// exec.pre veto envelope already carries the reason
+			// (incl. run casu orient); never nest it.
+			if m, ok := parsed.(map[string]any); ok && m["decision"] == "deny" {
+				return out
+			}
 			switch parsed.(type) {
 			case []any, map[string]any:
 				b, err := json.Marshal(map[string]any{

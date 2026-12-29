@@ -93,10 +93,13 @@ func runShim(name string, args []string) int {
 	start := time.Now()
 	if cls, ok := table.Classes[class]; ok && cls.StateChanging {
 		surfaceOnce(class)
-		if valid, msg := table.validate(class, st.Doctor, st.Tx); !valid {
-			fmt.Fprintln(os.Stderr, "casu-shell: refused:", msg)
+		if v := evaluateVeto(table, class, full, st.Doctor, st.Tx); v != nil {
+			fmt.Fprintln(os.Stderr, "casu-shell: refused:", v.Reason)
+			fmt.Fprint(os.Stdout, v.json(strings.Join(full, " "), class, st.Doctor, st.Tx))
 			record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(full, " "),
-				"class": class, "verdict": "refused", "doc": cls.Doc, "refused": msg,
+				"class": class, "verdict": "refused", "decision": "deny",
+				"hook": "exec.pre", "binding": v.Binding, "reason": v.Reason,
+				"remedy": v.Remedy, "doc": v.Doc,
 				"exit": 126, "doctor": st.Doctor, "tx": st.Tx, "via": "shim"})
 			return 126
 		}

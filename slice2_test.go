@@ -14,6 +14,10 @@ func slice2Shell(t *testing.T, doctor, tx string) (*shell, *bytes.Buffer) {
 	if err != nil {
 		t.Skip("transition table unavailable")
 	}
+	marker := filepath.Join(t.TempDir(), "orient-marker")
+	os.WriteFile(marker, []byte("ok\n"), 0o600)
+	t.Setenv("CASU_SHELL_ORIENT_MARKER", marker)
+	t.Setenv("CASU_SHELL_ORIENT", "")
 	var buf bytes.Buffer
 	return &shell{table: table, doctor: doctor, tx: tx, stdout: &buf, stderr: &buf,
 		vars: map[string]string{}, funcs: map[string]node{}, surfaced: map[string]bool{}}, &buf

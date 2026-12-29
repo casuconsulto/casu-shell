@@ -17,6 +17,10 @@ func TestStateRefreshRefusalAndConventions(t *testing.T) {
 	t.Setenv("CASU_SHELL_STATE_FILE", state)
 	t.Setenv("CASU_SHELL_CONVENTIONS_FILE", conv)
 	t.Setenv("CASU_SHELL_LOG", filepath.Join(dir, "log.jsonl"))
+	marker := filepath.Join(dir, "orient-marker")
+	os.WriteFile(marker, []byte("ok\n"), 0o600)
+	t.Setenv("CASU_SHELL_ORIENT_MARKER", marker)
+	t.Setenv("CASU_SHELL_ORIENT", "")
 	table, err := loadTable()
 	if err != nil {
 		t.Fatal(err)
@@ -30,9 +34,14 @@ func TestStateRefreshRefusalAndConventions(t *testing.T) {
 		t.Fatalf("exit=%d want 126; stderr=%s", code, errb.String())
 	}
 	s := errb.String()
-	for _, want := range []string{"casu state doctor=red tx=closed", "conventions git (git-push)", "git-from-start", "refused: invalid transition: class=git-push doctor=red tx=closed", "kb/conventions-git-ssh.md"} {
+	for _, want := range []string{"casu state doctor=red tx=closed", "conventions git (git-push)", "git-from-start", "refused: doctor red"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("stderr missing %q:\n%s", want, s)
+		}
+	}
+	for _, want := range []string{`"decision":"deny"`, `"binding":"global.doctor-ok"`, `"doc":"kb/conventions-process.md"`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("stdout envelope missing %q:\n%s", want, out.String())
 		}
 	}
 	log, _ := os.ReadFile(filepath.Join(dir, "log.jsonl"))

@@ -27,6 +27,10 @@ func TestShimRefusesRedGitPush(t *testing.T) {
 	t.Setenv("CASU_SHELL_STATE_FILE", state)
 	t.Setenv("CASU_SHELL_CONVENTIONS", "0")
 	t.Setenv("CASU_SHELL_LOG", filepath.Join(dir, "history.jsonl"))
+	marker := filepath.Join(dir, "orient-marker")
+	os.WriteFile(marker, []byte("ok\n"), 0o600)
+	t.Setenv("CASU_SHELL_ORIENT_MARKER", marker)
+	t.Setenv("CASU_SHELL_ORIENT", "")
 	if code := runShim("git", []string{"push"}); code != 126 {
 		t.Fatalf("red git push via shim: got %d want 126", code)
 	}

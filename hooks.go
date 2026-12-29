@@ -12,8 +12,9 @@ import (
 	"time"
 )
 
-// tx-lifecycle hooks (spec tx-lifecycle): exec.pre may refuse (transition
-// validation in runSimple), exec.post records. hooks/conditions silent by
+// tx-lifecycle hooks (spec tx-lifecycle): exec.pre may veto (veto.go:
+// deny+reason envelope on stdout, exit 126, command never runs),
+// exec.post records. hooks/conditions silent by
 // default; CASU_SHELL_VERBOSE=1 announces firings on stderr. git-push
 // exec.post notifies casu lifecycle so a feature tx discharges on push.
 func (sh *shell) fireHook(hook, class, cmd string, exit int) {

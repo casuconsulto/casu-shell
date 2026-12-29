@@ -365,7 +365,7 @@ type value struct {
 var lsColumns = []string{"mode", "links", "owner", "group", "size", "modified", "name", "target"}
 
 func (v value) render() string {
-	if v.objects == nil || v.kind == "git-status" || v.kind == "rag-result" {
+	if v.objects == nil || v.kind == "git-status" || v.kind == "veto" || v.kind == "rag-result" {
 		// git-status objects enrich for pipelines; rendering keeps
 		// the original porcelain text, never re-joined fields.
 		return v.text
@@ -703,12 +703,12 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 		if cls, ok := sh.table.Classes[class]; ok && cls.StateChanging {
 			sh.surfaceConventions(class)
 		}
-		if ok, msg := sh.table.validate(class, sh.doctor, sh.tx); !ok {
-			fmt.Fprintln(sh.stderr, "casu-shell: refused:", msg)
-			record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(args, " "), "class": class, "verdict": "refused", "doc": sh.table.Classes[class].Doc, "refused": msg, "exit": 126, "doctor": sh.doctor, "tx": sh.tx})
-			sh.lastExit = 126
-			sh.lastCmd, sh.lastClass, sh.lastCmdExit = strings.Join(args, " "), class, 126
-			return value{nil, "", "text"}, 126
+		// exec.pre veto: deny prevents execution, reason envelope
+		// on stdout (veto.go), exit 126, recorded.
+		if v := evaluateVeto(sh.table, class, cmd.args, sh.doctor, sh.tx); v != nil {
+			out, code := sh.denyCommand(v, args, class, start)
+			fmt.Fprint(sh.stdout, out.text)
+			return out, code
 		}
 	}
 	if sh.xtrace && len(cmd.args) > 0 {

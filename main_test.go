@@ -16,6 +16,11 @@ func testShell(t *testing.T, doctor, tx string) (*shell, *bytes.Buffer, *bytes.B
 	os.WriteFile(p, []byte(table), 0o644)
 	t.Setenv("CASU_SHELL_TRANSITIONS", p)
 	t.Setenv("CASU_SHELL_LOG", filepath.Join(dir, "log.jsonl"))
+	// orient receipt present by default; veto tests remove it
+	marker := filepath.Join(dir, "orient-marker")
+	os.WriteFile(marker, []byte("ok\n"), 0o600)
+	t.Setenv("CASU_SHELL_ORIENT_MARKER", marker)
+	t.Setenv("CASU_SHELL_ORIENT", "")
 	tbl, err := loadTable()
 	if err != nil {
 		t.Fatal(err)
@@ -76,13 +81,20 @@ func TestEnrichJSONStdout(t *testing.T) {
 }
 
 func TestRefusalRedDoctorStateChanging(t *testing.T) {
-	sh, _, errb := testShell(t, "red", "none")
+	sh, out, errb := testShell(t, "red", "none")
 	code := sh.runLine("git push origin main")
 	if code != 126 {
 		t.Fatalf("code=%d", code)
 	}
-	if !strings.Contains(errb.String(), "invalid transition") || !strings.Contains(errb.String(), "kb/git.md") {
+	if !strings.Contains(errb.String(), "doctor red") {
 		t.Fatalf("stderr=%q", errb.String())
+	}
+	// reason envelope on stdout: what agent harnesses surface
+	for _, want := range []string{`"decision":"deny"`, `"binding":"global.doctor-ok"`,
+		`"reason":"doctor red`, `"remedy":"run casu errors list`, `"exit":126`} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("stdout envelope missing %q: %q", want, out.String())
+		}
 	}
 }
 

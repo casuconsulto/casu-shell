@@ -231,7 +231,8 @@ func TestInteractivePromptAndContinuation(t *testing.T) {
 func TestExitBuiltinAndCleanRefusal(t *testing.T) {
 	sh, out, errb := testShell(t, "red", "none")
 	code := sh.runLine("git push origin main")
-	if code != 126 || out.Len() != 0 || !strings.Contains(errb.String(), "refused") {
+	if code != 126 || !strings.Contains(out.String(), `"decision":"deny"`) ||
+		!strings.Contains(errb.String(), "refused") {
 		t.Fatalf("refusal code=%d stdout=%q stderr=%q", code, out, errb)
 	}
 	sh2, out2, _ := testShell(t, "unknown", "none")
