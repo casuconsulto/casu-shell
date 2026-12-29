@@ -365,7 +365,7 @@ type value struct {
 var lsColumns = []string{"mode", "links", "owner", "group", "size", "modified", "name", "target"}
 
 func (v value) render() string {
-	if v.objects == nil || v.kind == "git-status" {
+	if v.objects == nil || v.kind == "git-status" || v.kind == "rag-result" {
 		// git-status objects enrich for pipelines; rendering keeps
 		// the original porcelain text, never re-joined fields.
 		return v.text
@@ -763,7 +763,7 @@ func isBuiltin(name string) bool {
 		"declare", "typeset", "set", "test", "[", "true", "false", "count",
 		"json", "where", "trap", "jobs", "fg", "bg", "wait", "kill", "exit",
 		"exec", "command", "type", "alias", "unalias", "umask", "hash",
-		"readonly", "read", "eval", ".", "source", "friction":
+		"readonly", "read", "eval", ".", "source", "friction", "rag":
 		return true
 	}
 	return false
@@ -847,6 +847,8 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		return value{nil, "", "text"}, 0
 	case "friction":
 		return sh.frictionBuiltin(cmd.args[1:])
+	case "rag":
+		return sh.ragBuiltin(cmd.args[1:])
 	case "pwd":
 		cwd, _ := os.Getwd()
 		return value{nil, cwd + "\n", "text"}, 0
