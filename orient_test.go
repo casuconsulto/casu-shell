@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,5 +82,120 @@ func TestOrientRunDetection(t *testing.T) {
 		if isOrientRun(args) {
 			t.Fatalf("false positive: %v", args)
 		}
+	}
+}
+
+func TestOrientInjectStdout(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "alpha.txt"), []byte("x"), 0o644)
+	t.Setenv("CASU_SHELL_ORIENT", "")
+	t.Setenv("CASU_SHELL_ORIENT_MARKER", filepath.Join(dir, "marker"))
+	t.Setenv("CASU_SHELL_LOG", filepath.Join(dir, "log.jsonl"))
+	t.Setenv("CASU_SHELL_STATE_FILE", "")
+	var out, errb bytes.Buffer
+	sh := &shell{stdout: &out, stderr: &errb, doctor: "ok", tx: "open",
+		orientInject: true}
+	sh.ensureInit()
+	// trivial first: no injection, not consumed
+	if code := sh.runLine("echo hi"); code != 0 {
+		t.Fatalf("echo exit %d", code)
+	}
+	if out.String() != "hi\n" {
+		t.Fatalf("trivial output polluted: %q", out.String())
+	}
+	// first non-trivial: prompt prepended to stdout, stderr clean
+	out.Reset()
+	if code := sh.runLine("ls " + dir); code != 0 {
+		t.Fatalf("ls exit %d stderr %q", code, errb.String())
+	}
+	if !strings.HasPrefix(out.String(), orientPrompt) ||
+		!strings.Contains(out.String(), "alpha.txt") {
+		t.Fatalf("stdout injection missing: %q", out.String())
+	}
+	if strings.Contains(errb.String(), "casu orient") {
+		t.Fatalf("prompt leaked to stderr: %q", errb.String())
+	}
+	// same session: no repeat
+	out.Reset()
+	sh.runLine("ls " + dir)
+	if strings.Contains(out.String(), "casu orient") {
+		t.Fatalf("repeat injection: %q", out.String())
+	}
+	// showing still writes no marker
+	if _, err := os.Stat(filepath.Join(dir, "marker")); err == nil {
+		t.Fatal("marker written on inject, want only on run")
+	}
+	// recorded with mode
+	log, _ := os.ReadFile(filepath.Join(dir, "log.jsonl"))
+	if !strings.Contains(string(log), `"mode":"stdout-inject"`) {
+		t.Fatalf("inject not recorded: %s", log)
+	}
+}
+
+func TestOrientInjectJSONEnvelope(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "alpha.txt"), []byte("x"), 0o644)
+	t.Setenv("CASU_SHELL_ORIENT", "")
+	t.Setenv("CASU_SHELL_ORIENT_MARKER", filepath.Join(dir, "marker"))
+	t.Setenv("CASU_SHELL_LOG", filepath.Join(dir, "log.jsonl"))
+	t.Setenv("CASU_SHELL_STATE_FILE", "")
+	var out, errb bytes.Buffer
+	sh := &shell{stdout: &out, stderr: &errb, doctor: "ok", tx: "open",
+		orientInject: true}
+	sh.ensureInit()
+	// structured pipeline: valid json envelope, orient_prompt field
+	if code := sh.runLine("ls " + dir + " | json"); code != 0 {
+		t.Fatalf("ls|json exit %d stderr %q", code, errb.String())
+	}
+	var env struct {
+		OrientPrompt string           `json:"orient_prompt"`
+		Data         []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("envelope not valid json: %v %q", err, out.String())
+	}
+	if !strings.Contains(env.OrientPrompt, "run: casu orient") {
+		t.Fatalf("orient_prompt field wrong: %q", env.OrientPrompt)
+	}
+	found := false
+	for _, o := range env.Data {
+		if o["name"] == "alpha.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("data lost in envelope: %q", out.String())
+	}
+	// after orient runs (marker), json is bare again
+	markOrientRun()
+	out.Reset()
+	sh2 := &shell{stdout: &out, stderr: &errb, orientInject: true}
+	sh2.ensureInit()
+	sh2.runLine("ls " + dir + " | json")
+	var bare []map[string]any
+	if err := json.Unmarshal(out.Bytes(), &bare); err != nil {
+		t.Fatalf("post-orient json wrapped: %v %q", err, out.String())
+	}
+}
+
+func TestOrientInjectInteractiveUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CASU_SHELL_ORIENT", "")
+	t.Setenv("CASU_SHELL_ORIENT_MARKER", filepath.Join(dir, "marker"))
+	t.Setenv("CASU_SHELL_LOG", filepath.Join(dir, "log.jsonl"))
+	t.Setenv("CASU_SHELL_STATE_FILE", "")
+	var out, errb bytes.Buffer
+	// interactive: runLine never injects into stdout even if the
+	// flag leaked on; stderr prompt path (maybeOrientPrompt) owns it
+	sh := &shell{stdout: &out, stderr: &errb, interactive: true,
+		orientInject: true}
+	sh.ensureInit()
+	sh.runLine("ls " + dir)
+	if strings.Contains(out.String(), "casu orient") {
+		t.Fatalf("interactive stdout polluted: %q", out.String())
+	}
+	if !sh.maybeOrientPrompt("ls") ||
+		!strings.Contains(errb.String(), "run: casu orient") {
+		t.Fatalf("interactive stderr prompt missing: %q", errb.String())
 	}
 }

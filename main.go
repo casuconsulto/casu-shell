@@ -473,11 +473,12 @@ type shell struct {
 	pendingStdin string
 	lastReadSrc  string
 	// last completed command, for friction entries (friction.go)
-	lastCmd     string
-	lastClass   string
-	lastCmdExit int
-	orientShown bool
-	xtrace      bool
+	lastCmd      string
+	lastClass    string
+	lastCmdExit  int
+	orientShown  bool
+	orientInject bool // non-interactive entry: prompt into stdout
+	xtrace       bool
 }
 
 func (sh *shell) ensureInit() {
@@ -508,6 +509,13 @@ func (sh *shell) ensureInit() {
 }
 
 func (sh *shell) runLine(line string) int {
+	if code, handled := sh.runLineOrientInject(line); handled {
+		return code
+	}
+	return sh.runLineInner(line)
+}
+
+func (sh *shell) runLineInner(line string) int {
 	if strings.TrimSpace(line) == "" {
 		return sh.lastExit
 	}
@@ -1034,9 +1042,12 @@ func main() {
 				sh.zero = args[2]
 				sh.positional = args[3:]
 			}
-			// -c: zero pollution. no prompt/banner; conventions and
-			// recording never touch stdout, stderr only refusals.
-			sh.maybeOrientPrompt(args[1])
+			// -c: no banner; conventions/recording never touch
+			// stdout, stderr only refusals. sole exception: the
+			// orient prompt is injected into the first non-trivial
+			// command's buffered stdout until casu orient runs
+			// (orient.go) — stdout is what agent harnesses surface.
+			sh.orientInject = true
 			os.Exit(sh.finish(sh.runLine(args[1])))
 		case a == "-l" || a == "--login":
 			login = true
@@ -1088,7 +1099,7 @@ func main() {
 						sh.zero = rest[0]
 						sh.positional = rest[1:]
 					}
-					sh.maybeOrientPrompt(cmdStr)
+					sh.orientInject = true
 					os.Exit(sh.finish(sh.runLine(cmdStr)))
 				default:
 					consumed = false
@@ -1114,6 +1125,9 @@ scriptOrStdin:
 			}
 		}
 	}
+	// script + piped stdin are non-interactive: orient injection
+	// into stdout applies. interactive keeps stderr (runInteractive).
+	sh.orientInject = true
 	if len(args) >= 1 {
 		b, err := os.ReadFile(args[0])
 		if err != nil {

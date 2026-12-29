@@ -1,8 +1,10 @@
 package main
 
 // slice 3: heredoc, case/esac, trap, job control, interactive prompt.
-// -c contract: nothing on stdout but command output; stderr only
-// refusals/errors (conventions surfacing is interactive-only).
+// -c contract: nothing on stdout but command output — sole
+// exception, the orient prompt injected into the first non-trivial
+// command's buffered stdout until casu orient runs (orient.go);
+// stderr only refusals/errors (conventions surfacing interactive-only).
 
 import (
 	"bufio"

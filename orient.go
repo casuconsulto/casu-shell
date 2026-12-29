@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,8 +15,12 @@ import (
 // repeats in every new instance until casu orient actually runs that
 // day: the marker is written on run, never on show, and trivial
 // commands (--help, echo, pwd, ...) neither trigger nor consume it.
-// interactive and -c (stderr, stdout clean), dismissible via
-// CASU_SHELL_ORIENT=0, recorded.
+// interactive: stderr before the command. non-interactive (-c,
+// script, piped stdin): agent exec harnesses surface stdout as the
+// command result and stderr is easily missed, so the first
+// non-trivial command's stdout is buffered and the prompt prepended
+// to it; json output gets an envelope field instead of corruption.
+// dismissible via CASU_SHELL_ORIENT=0, recorded.
 const orientPrompt = "casu-shell: to orient yourself to what you need to do, run: casu orient\n" +
 	"casu-shell: repeats each new shell until casu orient runs today; CASU_SHELL_ORIENT=0 dismisses\n"
 
@@ -99,19 +105,72 @@ func markOrientRun() {
 	os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)+"\n"), 0o600)
 }
 
-// maybeOrientPrompt prints the prompt if due before line; returns
-// true if shown. showing never writes the marker.
-func (sh *shell) maybeOrientPrompt(line string) bool {
+// orientDue: prompt owed before line. showing never writes the
+// marker; only a successful casu orient run does.
+func (sh *shell) orientDue(line string) bool {
 	if sh.orientShown || os.Getenv("CASU_SHELL_ORIENT") == "0" {
 		return false
 	}
-	if isTrivialLine(line) || orientDone() {
+	return !isTrivialLine(line) && !orientDone()
+}
+
+func (sh *shell) recordOrientPrompt(mode string) {
+	record(map[string]any{"ts": time.Now().Format(time.RFC3339),
+		"cmd": "casu orient (prompt)", "class": "orient-prompt",
+		"mode": mode, "verdict": "valid", "exit": 0,
+		"doctor": sh.doctor, "tx": sh.tx})
+}
+
+// maybeOrientPrompt prints the prompt to stderr if due before line
+// (interactive path); returns true if shown.
+func (sh *shell) maybeOrientPrompt(line string) bool {
+	if !sh.orientDue(line) {
 		return false
 	}
 	sh.orientShown = true
 	fmt.Fprint(sh.stderr, orientPrompt)
-	record(map[string]any{"ts": time.Now().Format(time.RFC3339),
-		"cmd": "casu orient (prompt)", "class": "orient-prompt",
-		"verdict": "valid", "exit": 0, "doctor": sh.doctor, "tx": sh.tx})
+	sh.recordOrientPrompt("stderr")
 	return true
+}
+
+// injectOrientOutput prepends the prompt to buffered stdout. json
+// output (structured pipelines, e.g. `ls | json`) is wrapped in an
+// envelope carrying orient_prompt, never corrupted with raw text.
+func injectOrientOutput(out string) string {
+	trimmed := strings.TrimSpace(out)
+	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
+		var parsed any
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			switch parsed.(type) {
+			case []any, map[string]any:
+				b, err := json.Marshal(map[string]any{
+					"orient_prompt": strings.TrimSpace(orientPrompt),
+					"data":          parsed,
+				})
+				if err == nil {
+					return string(b) + "\n"
+				}
+			}
+		}
+	}
+	return orientPrompt + out
+}
+
+// runLineOrientInject buffers the first non-trivial top-level
+// non-interactive line's stdout and injects the prompt into it.
+// returns handled=false when no injection is due.
+func (sh *shell) runLineOrientInject(line string) (int, bool) {
+	if sh.interactive || !sh.orientInject || sh.depth != 0 || !sh.orientDue(line) {
+		return 0, false
+	}
+	sh.orientShown = true
+	sh.recordOrientPrompt("stdout-inject")
+	sh.ensureInit()
+	saved := sh.stdout
+	var buf bytes.Buffer
+	sh.stdout = &buf
+	code := sh.runLineInner(line)
+	sh.stdout = saved
+	fmt.Fprint(saved, injectOrientOutput(buf.String()))
+	return code, true
 }
