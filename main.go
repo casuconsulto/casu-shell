@@ -209,16 +209,17 @@ func classify(cmd *command) string {
 		return "read"
 	}
 	a := cmd.args
+	base := filepath.Base(a[0])
 	switch {
-	case a[0] == "git" && gitSubcommand(a) == "push":
+	case base == "git" && gitSubcommand(a) == "push":
 		return "git-push"
-	case a[0] == "ssh" || a[0] == "scp":
+	case base == "ssh" || base == "scp" || base == "rsync":
 		return "ssh"
 	case strings.Contains(a[0], "driver") || a[0] == "deploy":
 		return "deploy"
 	case strings.Contains(a[0], "dns"):
 		return "dns"
-	case a[0] == "rm":
+	case base == "rm":
 		return "rm"
 	case len(cmd.redirect) > 0 && (cmd.redirect[">"] != "" || cmd.redirect[">>"] != ""):
 		return "write"
@@ -936,6 +937,16 @@ func doctorCheck() int {
 }
 
 func main() {
+	if base := filepath.Base(os.Args[0]); shimNames[base] {
+		os.Exit(runShim(base, os.Args[1:]))
+	}
+	if len(os.Args) > 2 && os.Args[1] == "shim" && shimNames[os.Args[2]] {
+		os.Exit(runShim(os.Args[2], os.Args[3:]))
+	}
+	if len(os.Args) > 2 && os.Args[1] == "surface" {
+		surfaceOnce(os.Args[2])
+		return
+	}
 	table, err := loadTable()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "casu-shell: transition table:", err)

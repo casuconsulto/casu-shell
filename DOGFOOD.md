@@ -37,3 +37,23 @@ entry format:
 ## 2026-12-29T08:28:30Z [open] friction log output renders tab-joined object row in -c, sentence would read better
 - last: `(none this session)` (class none, exit 0, cwd /home/hatch/workspace/casu)
 - doctor: ok · tx: open
+
+## 2026-12-29T03:03:05-06:00 [open] exec tool runs bash not login shell, casu/count/friction not on PATH
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch)
+- doctor: ok · tx: open
+
+## 2026-12-29T03:03:08-06:00 [open] semicolon in friction note parsed as separator, note truncated and tail executed as command
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch)
+- doctor: ok · tx: open
+
+## 2026-12-29T09:05:07Z [open] test-note-xyz
+- last: `pwd` (class read, exit 0, cwd /tmp/shelltest)
+- doctor: ok · tx: open
+
+## 2026-12-29T09:26:46Z [open] exec PATH lacks ~/.local/bin and BASH_ENV unset by runtime: shims only bind when hook exported, remaining bypass named
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch)
+- doctor: ok · tx: open
+
+## 2026-12-29T09:26:46Z [open] absolute-path git push classified read before shim slice, basename classify fixed
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch)
+- doctor: ok · tx: open

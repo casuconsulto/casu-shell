@@ -125,6 +125,22 @@ else
   echo "reinstall: login shell for $target_user: $current_shell -> $bin"
 fi
 
+# --- PATH shims + BASH_ENV (exec-tool bash bypass binding) ---
+bin_dir=$(dirname -- "$bin")
+for shim in git ssh rm scp rsync; do
+  ln -sf "$bin" "$bin_dir/$shim"
+done
+echo "reinstall: shims git/ssh/rm/scp/rsync -> $bin in $bin_dir"
+bash_env_dir="${HOME:-/home/hatch}/.config/casu-shell"
+mkdir -p "$bash_env_dir"
+cp "$script_dir/bash-env.sh" "$bash_env_dir/bash-env.sh"
+for rc in "${HOME:-/home/hatch}/.bashrc" "${HOME:-/home/hatch}/.profile"; do
+  touch "$rc"
+  grep -q 'casu-shell/bash-env.sh' "$rc" || \
+    echo 'export BASH_ENV="$HOME/.config/casu-shell/bash-env.sh"' >> "$rc"
+done
+echo "reinstall: BASH_ENV hook at $bash_env_dir/bash-env.sh (runtime must export BASH_ENV for exec-tool shells)"
+
 # --- verify ---
 if [ "$no_chsh" = "1" ]; then
   CASU_SHELL_BIN=$bin "$bin" -c 'echo casu-shell-ok'
