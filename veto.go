@@ -42,8 +42,9 @@ func (v *veto) json(cmd, class, doctor, tx string) string {
 
 // evaluateVeto runs the exec.pre bindings in declaration order.
 // stateChanging comes from the transition table class; unknown class
-// is itself a deny (no transition entry, fail loud).
-func evaluateVeto(table *transitionTable, class string, args []string, doctor, tx string) *veto {
+// is itself a deny (no transition entry, fail loud). orientReceipt
+// is scoped to the caller's shell session / agent instance.
+func evaluateVeto(table *transitionTable, class string, args []string, doctor, tx string, orientReceipt bool) *veto {
 	if table == nil {
 		return nil
 	}
@@ -59,10 +60,10 @@ func evaluateVeto(table *transitionTable, class string, args []string, doctor, t
 	}
 	// global.orient-receipt: orient.not-received + refuse.
 	// CASU_SHELL_ORIENT=0 is the standing explicit dismissal.
-	if os.Getenv("CASU_SHELL_ORIENT") != "0" && !orientDone() {
+	if os.Getenv("CASU_SHELL_ORIENT") != "0" && !orientReceipt {
 		return &veto{Binding: "global.orient-receipt",
-			Reason: "orient receipt required before state-changing command",
-			Remedy: "run casu orient, then retry the command",
+			Reason: "orient receipt required before state-changing command (this session has not run casu orient)",
+			Remedy: "run casu orient in this session, then retry the command",
 			Doc:    "kb/conventions-process.md"}
 	}
 	// global.doctor-ok: doctor red + refuse.
@@ -98,9 +99,12 @@ func (sh *shell) denyCommand(v *veto, args []string, class string, start time.Ti
 		"class": class, "verdict": "refused", "decision": "deny",
 		"hook": "exec.pre", "binding": v.Binding, "reason": v.Reason,
 		"remedy": v.Remedy, "doc": v.Doc, "exit": 126,
+		"session": sh.sessionID(),
 		"doctor": sh.doctor, "tx": sh.tx})
 	sh.lastExit = 126
 	sh.lastCmd, sh.lastClass, sh.lastCmdExit = cmd, class, 126
 	env := v.envelope(cmd, class, sh.doctor, sh.tx)
-	return value{[]map[string]any{env}, v.json(cmd, class, sh.doctor, sh.tx), "veto"}, 126
+	env["session"] = sh.sessionID()
+	b, _ := json.Marshal(env)
+	return value{[]map[string]any{env}, string(b) + "\n", "veto"}, 126
 }

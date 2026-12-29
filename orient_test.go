@@ -47,10 +47,10 @@ func TestOrientPromptRepeatsUntilRun(t *testing.T) {
 		t.Fatal("prompt before casu orient itself")
 	}
 	// marker only when orient actually runs
-	markOrientRun()
+	sh.markOrientRun()
 	sh4 := &shell{stderr: &errb}
 	if sh4.maybeOrientPrompt("ls") {
-		t.Fatal("prompt after orient run same day")
+		t.Fatal("prompt after orient run same session")
 	}
 	// recorded
 	log, _ := os.ReadFile(filepath.Join(dir, "log.jsonl"))
@@ -167,7 +167,7 @@ func TestOrientInjectJSONEnvelope(t *testing.T) {
 		t.Fatalf("data lost in envelope: %q", out.String())
 	}
 	// after orient runs (marker), json is bare again
-	markOrientRun()
+	sh.markOrientRun()
 	out.Reset()
 	sh2 := &shell{stdout: &out, stderr: &errb, orientInject: true}
 	sh2.ensureInit()

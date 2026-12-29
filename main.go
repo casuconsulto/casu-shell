@@ -609,6 +609,8 @@ type shell struct {
 	lastCmdExit       int
 	orientShown       bool
 	orientInject      bool // non-interactive entry: prompt into stdout
+	session           string
+	orientDoneSession bool // casu orient ran in this session
 	launchBannerShown bool // CASU_SHELL_LAUNCH_STDOUT banner printed
 	xtrace            bool
 }
@@ -638,6 +640,7 @@ func (sh *shell) ensureInit() {
 	if sh.stderr == nil {
 		sh.stderr = os.Stderr
 	}
+	sh.sessionID()
 }
 
 func (sh *shell) runLine(line string) int {
@@ -705,7 +708,7 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 		}
 		// exec.pre veto: deny prevents execution, reason envelope
 		// on stdout (veto.go), exit 126, recorded.
-		if v := evaluateVeto(sh.table, class, cmd.args, sh.doctor, sh.tx); v != nil {
+		if v := evaluateVeto(sh.table, class, cmd.args, sh.doctor, sh.tx, sh.orientReceipt()); v != nil {
 			out, code := sh.denyCommand(v, args, class, start)
 			fmt.Fprint(sh.stdout, out.text)
 			return out, code
@@ -721,7 +724,7 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 	out, code := sh.execCmd(cmd, in)
 	sh.fireHookArgs("exec.post", class, strings.Join(cmd.args, " "), code, cmd.args, cmd.redirect)
 	if code == 0 && isOrientRun(cmd.args) {
-		markOrientRun()
+		sh.markOrientRun()
 	}
 	sum := sha256.Sum256([]byte(out.render()))
 	cwd, _ := os.Getwd()
@@ -1011,7 +1014,7 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		return value{objs, "", in.kind}, 0
 	}
 	c := exec.Command(cmd.args[0], cmd.args[1:]...)
-	env := os.Environ()
+	env := append(os.Environ(), "CASU_SHELL_SESSION_ID="+sh.sessionID())
 	for k, v := range cmd.env {
 		env = append(env, k+"="+v)
 	}
@@ -1144,6 +1147,7 @@ func main() {
 	sh := &shell{table: table, doctor: st.Doctor, tx: st.Tx, stdout: os.Stdout, stderr: os.Stderr,
 		vars: map[string]string{}, funcs: map[string]node{}, surfaced: map[string]bool{}}
 	sh.ensureInit()
+	os.Setenv("CASU_SHELL_SESSION_ID", sh.sessionID())
 	// ensure ~/.local/bin on PATH for login use
 	if home := effectiveHome(); home != "" {
 		localBin := filepath.Join(home, ".local/bin")

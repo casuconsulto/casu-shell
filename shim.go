@@ -93,7 +93,7 @@ func runShim(name string, args []string) int {
 	start := time.Now()
 	if cls, ok := table.Classes[class]; ok && cls.StateChanging {
 		surfaceOnce(class)
-		if v := evaluateVeto(table, class, full, st.Doctor, st.Tx); v != nil {
+		if v := evaluateVeto(table, class, full, st.Doctor, st.Tx, orientReceiptDone(resolveSessionID())); v != nil {
 			fmt.Fprintln(os.Stderr, "casu-shell: refused:", v.Reason)
 			fmt.Fprint(os.Stdout, v.json(strings.Join(full, " "), class, st.Doctor, st.Tx))
 			record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(full, " "),

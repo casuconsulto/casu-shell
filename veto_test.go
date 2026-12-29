@@ -11,7 +11,7 @@ import (
 func TestVetoOrientReceiptPreventsCommand(t *testing.T) {
 	sh, out, _ := testShell(t, "ok", "open")
 	dir := t.TempDir()
-	// no orient receipt today
+	// no orient receipt in this session
 	t.Setenv("CASU_SHELL_ORIENT_MARKER", filepath.Join(dir, "no-marker"))
 	target := filepath.Join(dir, "made.txt")
 	code := sh.runLine("touch " + target)
@@ -83,7 +83,7 @@ func TestVetoRedirectTargetUntouched(t *testing.T) {
 
 func TestVetoAllowReadAndValidWrite(t *testing.T) {
 	sh, out, _ := testShell(t, "ok", "open")
-	if v := evaluateVeto(sh.table, "read", []string{"ls"}, "red", "none"); v != nil {
+	if v := evaluateVeto(sh.table, "read", []string{"ls"}, "red", "none", false); v != nil {
 		t.Fatalf("read vetoed: %+v", v)
 	}
 	dir := t.TempDir()

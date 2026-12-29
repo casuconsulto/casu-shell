@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,10 +19,19 @@ import (
 // inject-stdout action adapter + orient.not-received predicate;
 // conventions surfacing is global.conventions-surface, same shape.
 // orient prompt (oz 2026-12-29): any new casu-shell instance, before
-// the first command, prompts to run casu orient first. the prompt
-// repeats in every new instance until casu orient actually runs that
-// day: the marker is written on run, never on show, and trivial
-// commands (--help, echo, pwd, ...) neither trigger nor consume it.
+// the first command, prompts to run casu orient first. receipt scope
+// is the shell session / agent instance, never the day: a subagent
+// (fresh agent instance) or a fresh shell with no session id starts
+// unoriented even if another session oriented minutes ago. session
+// id resolution: CASU_SHELL_SESSION_ID (explicit, exported to
+// children so nested shells/shims/casu orient share the session),
+// else JARVIS_SESSION_ID (runtime per-agent-instance id; subagents
+// get a fresh one), else a generated per-process id. receipt file:
+// ~/.cache/casu-shell/orient-sessions/<sha256(session id)>, written
+// on run, never on show; trivial commands (--help, echo, pwd, ...)
+// neither trigger nor consume it. CASU_SHELL_ORIENT_MARKER pins an
+// exact receipt file (tests/toy), CASU_SHELL_ORIENT_SESSION_DIR
+// relocates the receipt directory.
 // interactive: stderr before the command. non-interactive (-c,
 // script, piped stdin): agent exec harnesses surface stdout as the
 // command result and stderr is easily missed, so the first
@@ -27,19 +39,54 @@ import (
 // to it; json output gets an envelope field instead of corruption.
 // dismissible via CASU_SHELL_ORIENT=0, recorded.
 const orientPrompt = "casu-shell: to orient yourself to what you need to do, run: casu orient\n" +
-	"casu-shell: repeats each new shell until casu orient runs today; CASU_SHELL_ORIENT=0 dismisses\n"
+	"casu-shell: repeats each new session until casu orient runs in this session; CASU_SHELL_ORIENT=0 dismisses\n"
 
-func orientMarker(now time.Time) string {
+// resolveSessionID: explicit env, else runtime agent-instance id,
+// else a fresh per-process id (new shell = new session).
+func resolveSessionID() string {
+	if v := os.Getenv("CASU_SHELL_SESSION_ID"); v != "" {
+		return v
+	}
+	if v := os.Getenv("JARVIS_SESSION_ID"); v != "" {
+		return v
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("shell-%d-%d", os.Getpid(), time.Now().UnixNano())
+	}
+	return fmt.Sprintf("shell-%d-%s", os.Getpid(), hex.EncodeToString(b[:]))
+}
+
+// orientReceiptPath: receipt file for a session. session id is
+// hashed into the filename so arbitrary env values cannot traverse.
+// mirrors casu src/orient-receipt.js exactly.
+func orientReceiptPath(sessionID string) string {
 	if v := os.Getenv("CASU_SHELL_ORIENT_MARKER"); v != "" {
 		return v
 	}
-	return filepath.Join(effectiveHome(), ".cache/casu-shell",
-		"orient-"+now.Format("2006-01-02"))
+	dir := os.Getenv("CASU_SHELL_ORIENT_SESSION_DIR")
+	if dir == "" {
+		dir = filepath.Join(effectiveHome(), ".cache/casu-shell/orient-sessions")
+	}
+	sum := sha256.Sum256([]byte(sessionID))
+	return filepath.Join(dir, hex.EncodeToString(sum[:]))
 }
 
-func orientDone() bool {
-	_, err := os.Stat(orientMarker(time.Now()))
+func orientReceiptDone(sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	_, err := os.Stat(orientReceiptPath(sessionID))
 	return err == nil
+}
+
+func writeOrientReceipt(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	path := orientReceiptPath(sessionID)
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	os.WriteFile(path, []byte(sessionID+"\n"+time.Now().Format(time.RFC3339)+"\n"), 0o600)
 }
 
 // isTrivialLine: commands that neither trigger nor consume the
@@ -102,21 +149,41 @@ func isOrientRun(args []string) bool {
 	return len(args) > 2 && filepath.Base(args[1]) == "casu.js" && args[2] == "orient"
 }
 
-// markOrientRun writes the day marker; called only when casu orient
-// actually ran successfully.
-func markOrientRun() {
-	marker := orientMarker(time.Now())
-	os.MkdirAll(filepath.Dir(marker), 0o755)
-	os.WriteFile(marker, []byte(time.Now().Format(time.RFC3339)+"\n"), 0o600)
+// sessionID resolves this shell's session identity. explicit env
+// wins on every call (export CASU_SHELL_SESSION_ID re-scopes the
+// session); otherwise the resolved id is cached per shell.
+func (sh *shell) sessionID() string {
+	if v := os.Getenv("CASU_SHELL_SESSION_ID"); v != "" {
+		sh.session = v
+		return v
+	}
+	if sh.session == "" {
+		sh.session = resolveSessionID()
+	}
+	return sh.session
+}
+
+// orientReceipt: this session has run casu orient (in-memory, or
+// receipt file written by casu orient / an earlier shell invocation
+// of the same agent instance).
+func (sh *shell) orientReceipt() bool {
+	return sh.orientDoneSession || orientReceiptDone(sh.sessionID())
+}
+
+// markOrientRun writes this session's receipt; called only when
+// casu orient actually ran successfully in this session.
+func (sh *shell) markOrientRun() {
+	sh.orientDoneSession = true
+	writeOrientReceipt(sh.sessionID())
 }
 
 // orientDue: prompt owed before line. showing never writes the
-// marker; only a successful casu orient run does.
+// receipt; only a successful casu orient run in this session does.
 func (sh *shell) orientDue(line string) bool {
 	if sh.orientShown || os.Getenv("CASU_SHELL_ORIENT") == "0" {
 		return false
 	}
-	return !isTrivialLine(line) && !orientDone()
+	return !isTrivialLine(line) && !sh.orientReceipt()
 }
 
 func (sh *shell) recordOrientPrompt(mode string) {
@@ -125,6 +192,7 @@ func (sh *shell) recordOrientPrompt(mode string) {
 		"mode": mode, "verdict": "valid", "exit": 0,
 		"binding": "global.orient-inject", "hook": "exec.pre",
 		"condition": "orient.not-received", "action": "inject-stdout",
+		"session": sh.sessionID(),
 		"doctor": sh.doctor, "tx": sh.tx})
 }
 
