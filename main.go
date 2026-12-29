@@ -210,7 +210,7 @@ func classify(cmd *command) string {
 	}
 	a := cmd.args
 	switch {
-	case a[0] == "git" && len(a) > 1 && a[1] == "push":
+	case a[0] == "git" && gitSubcommand(a) == "push":
 		return "git-push"
 	case a[0] == "ssh" || a[0] == "scp":
 		return "ssh"
@@ -227,6 +227,22 @@ func classify(cmd *command) string {
 	default:
 		return "read"
 	}
+}
+
+// gitSubcommand skips global options (git -C dir push, git -c k=v push).
+func gitSubcommand(a []string) string {
+	for i := 1; i < len(a); i++ {
+		switch a[i] {
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace":
+			i++
+		default:
+			if strings.HasPrefix(a[i], "-") {
+				continue
+			}
+			return a[i]
+		}
+	}
+	return ""
 }
 
 func isWriteCmd(s string) bool {
@@ -478,6 +494,7 @@ func (sh *shell) runLine(line string) int {
 		return sh.lastExit
 	}
 	sh.ensureInit()
+	sh.refreshState()
 	prog, err := parseProgram(line)
 	if err != nil {
 		fmt.Fprintln(sh.stderr, "casu-shell:", err)
@@ -529,7 +546,7 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 		}
 		if ok, msg := sh.table.validate(class, sh.doctor, sh.tx); !ok {
 			fmt.Fprintln(sh.stderr, "casu-shell: refused:", msg)
-			record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(args, " "), "class": class, "refused": msg, "exit": 126, "doctor": sh.doctor, "tx": sh.tx})
+			record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(args, " "), "class": class, "verdict": "refused", "doc": sh.table.Classes[class].Doc, "refused": msg, "exit": 126, "doctor": sh.doctor, "tx": sh.tx})
 			sh.lastExit = 126
 			sh.lastCmd, sh.lastClass, sh.lastCmdExit = strings.Join(args, " "), class, 126
 			return value{nil, "", "text"}, 126
@@ -538,7 +555,11 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 	out, code := sh.execCmd(cmd, in)
 	sum := sha256.Sum256([]byte(out.render()))
 	cwd, _ := os.Getwd()
-	record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(cmd.args, " "), "class": class, "cwd": cwd, "exit": code, "ms": time.Since(start).Milliseconds(), "kind": out.kind, "sha256": hex.EncodeToString(sum[:]), "doctor": sh.doctor, "tx": sh.tx})
+	doc := ""
+	if sh.table != nil {
+		doc = sh.table.Classes[class].Doc
+	}
+	record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(cmd.args, " "), "class": class, "verdict": "valid", "doc": doc, "cwd": cwd, "exit": code, "ms": time.Since(start).Milliseconds(), "kind": out.kind, "sha256": hex.EncodeToString(sum[:]), "doctor": sh.doctor, "tx": sh.tx})
 	sh.lastExit = code
 	if len(cmd.args) > 0 && cmd.args[0] != "friction" {
 		sh.lastCmd, sh.lastClass, sh.lastCmdExit = strings.Join(cmd.args, " "), class, code

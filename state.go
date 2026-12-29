@@ -64,6 +64,29 @@ var classConventions = map[string]string{
 	"rm": "direction", "write": "code",
 }
 
+// refreshState re-reads casu state before each line when a state file
+// is configured (toy scenario controls flip doctor/tx mid-session).
+// a state change clears surfaced conventions so they re-surface under
+// the new state, and is announced in interactive sessions.
+func (sh *shell) refreshState() {
+	if os.Getenv("CASU_SHELL_STATE_FILE") == "" {
+		return
+	}
+	st := fetchState()
+	if st.Doctor == sh.doctor && st.Tx == sh.tx {
+		return
+	}
+	sh.doctor, sh.tx = st.Doctor, st.Tx
+	sh.surfaced = map[string]bool{}
+	if sh.interactive {
+		red := ""
+		if len(st.Red) > 0 {
+			red = " red=" + strings.Join(st.Red, ",")
+		}
+		fmt.Fprintf(sh.stderr, "casu-shell: casu state doctor=%s tx=%s%s (shell-state)\n", st.Doctor, st.Tx, red)
+	}
+}
+
 // conventions surface on state-changing commands, once per class per process.
 func (sh *shell) surfaceConventions(class string) {
 	// -c contract: stderr only refusals. conventions surface in
@@ -76,16 +99,36 @@ func (sh *shell) surfaceConventions(class string) {
 		return
 	}
 	sh.surfaced[class] = true
-	args := append(casuCLI()[1:], "conventions", typ, "--minimal")
-	out, err := exec.Command(casuCLI()[0], args...).Output()
-	if err != nil {
+	var gates []string
+	// snapshot file first when configured (toy jail: no casu checkout);
+	// otherwise live casu cli query.
+	if f := os.Getenv("CASU_SHELL_CONVENTIONS_FILE"); f != "" {
+		if b, err := os.ReadFile(f); err == nil {
+			var snap struct {
+				Types map[string][]string `json:"types"`
+			}
+			if json.Unmarshal(b, &snap) == nil {
+				gates = snap.Types[typ]
+			}
+		}
+	}
+	if len(gates) == 0 {
+		args := append(casuCLI()[1:], "conventions", typ, "--minimal")
+		out, err := exec.Command(casuCLI()[0], args...).Output()
+		if err != nil {
+			return
+		}
+		for _, l := range strings.Split(string(out), "\n") {
+			if strings.HasPrefix(l, "- [gate]") {
+				gates = append(gates, l)
+			}
+		}
+	}
+	if len(gates) == 0 {
 		return
 	}
-	lines := strings.Split(string(out), "\n")
-	fmt.Fprintf(sh.stderr, "casu-shell: conventions %s (%s):\n", typ, class)
-	for _, l := range lines {
-		if strings.HasPrefix(l, "- [gate]") {
-			fmt.Fprintln(sh.stderr, " ", l)
-		}
+	fmt.Fprintf(sh.stderr, "casu-shell: conventions %s (%s) — gate entries, surfaced before execution:\n", typ, class)
+	for _, l := range gates {
+		fmt.Fprintln(sh.stderr, " ", l)
 	}
 }
