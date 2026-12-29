@@ -57,3 +57,19 @@ entry format:
 ## 2026-12-29T09:26:46Z [open] absolute-path git push classified read before shim slice, basename classify fixed
 - last: `(none this session)` (class none, exit 0, cwd /home/hatch)
 - doctor: ok · tx: open
+
+## 2026-12-29T09:29:47Z [open] orient experiment: fresh agent preliminary --help/echo consumed once-daily orient prompt, agent never ran casu orient
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch)
+- doctor: ok · tx: open
+
+## 2026-12-29T09:29:47Z [open] rm surfaced direction conventions not code/git, class-to-type mapping wrong
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch)
+- doctor: ok · tx: open
+
+## 2026-12-29T09:29:47Z [open] git status output garbled interleaved in casu-shell, set -x no trace
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch)
+- doctor: ok · tx: open
+
+## 2026-12-29T09:35:46Z [fixed 2026-12-29] ls -la enricher renders each field on own line, unreadable in orient retest
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch)
+- doctor: ok · tx: open

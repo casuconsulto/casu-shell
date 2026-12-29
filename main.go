@@ -360,11 +360,18 @@ type value struct {
 	kind    string // enriched kind or "text"
 }
 
+// lsColumns is the display order for ls-entry objects; render aligns
+// them tabular, one line per entry. pipeline objects are untouched.
+var lsColumns = []string{"mode", "links", "owner", "group", "size", "modified", "name", "target"}
+
 func (v value) render() string {
 	if v.objects == nil || v.kind == "git-status" {
 		// git-status objects enrich for pipelines; rendering keeps
 		// the original porcelain text, never re-joined fields.
 		return v.text
+	}
+	if v.kind == "ls-entry" {
+		return renderLs(v)
 	}
 	var b strings.Builder
 	for _, o := range v.objects {
@@ -382,14 +389,138 @@ func (v value) render() string {
 	return b.String()
 }
 
+// renderLs: tabular, one line per entry, columns aligned.
+// name-only entries (plain ls) render the original text verbatim.
+func renderLs(v value) string {
+	long := false
+	for _, o := range v.objects {
+		if _, ok := o["mode"]; ok {
+			long = true
+			break
+		}
+	}
+	if !long {
+		return v.text
+	}
+	rows := make([][]string, 0, len(v.objects))
+	widths := make([]int, len(lsColumns))
+	for _, o := range v.objects {
+		row := make([]string, len(lsColumns))
+		for i, col := range lsColumns {
+			if val, ok := o[col]; ok {
+				if col == "target" {
+					row[i] = "-> " + fmt.Sprintf("%v", val)
+				} else {
+					row[i] = fmt.Sprintf("%v", val)
+				}
+			}
+			if len(row[i]) > widths[i] {
+				widths[i] = len(row[i])
+			}
+		}
+		rows = append(rows, row)
+	}
+	var b strings.Builder
+	for _, row := range rows {
+		parts := []string{}
+		for i, cell := range row {
+			if cell == "" {
+				continue
+			}
+			switch lsColumns[i] {
+			case "links", "size": // numeric columns right-align
+				parts = append(parts, fmt.Sprintf("%*s", widths[i], cell))
+			case "name", "target": // trailing columns unpadded
+				parts = append(parts, cell)
+			default:
+				parts = append(parts, fmt.Sprintf("%-*s", widths[i], cell))
+			}
+		}
+		b.WriteString(strings.Join(parts, "  ") + "\n")
+	}
+	return b.String()
+}
+
+// lsLongFormat reports whether args request long listing (-l in any
+// combined short flag, or --format=long / --format long).
+func lsLongFormat(args []string) bool {
+	for i, a := range args[1:] {
+		if a == "--" {
+			break
+		}
+		if a == "--format=long" || (a == "--format" && i+2 < len(args) && args[i+2] == "long") {
+			return true
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a[1:], "l") {
+			return true
+		}
+	}
+	return false
+}
+
+// parseLsLine parses one `ls -l` line into an entry object.
+// ok=false for the "total N" header and unrecognized lines.
+func parseLsLine(line string) (map[string]any, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 9 || fields[0] == "total" {
+		return nil, false
+	}
+	mode := fields[0]
+	if len(mode) < 10 || !strings.ContainsRune("-dlbcps", rune(mode[0])) {
+		return nil, false
+	}
+	links, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return nil, false
+	}
+	obj := map[string]any{
+		"mode":     mode,
+		"links":    links,
+		"owner":    fields[2],
+		"group":    fields[3],
+		"modified": fields[5] + " " + fields[6] + " " + fields[7],
+	}
+	if size, err := strconv.Atoi(fields[4]); err == nil {
+		obj["size"] = size
+	} else {
+		obj["size"] = fields[4] // human sizes (-lh): 4.0K
+	}
+	// name is the remainder after the 8 fixed fields (spaces preserved);
+	// split symlink target off "name -> target".
+	rest := line
+	for i := 0; i < 8; i++ {
+		idx := strings.Index(rest, fields[i])
+		rest = strings.TrimLeft(rest[idx+len(fields[i]):], " \t")
+	}
+	if name, target, found := strings.Cut(rest, " -> "); found {
+		obj["name"] = name
+		obj["target"] = target
+	} else {
+		obj["name"] = rest
+	}
+	return obj, true
+}
+
 // enrichers: dispatch by command pattern; text fallback envelope.
 func enrich(cmd *command, out string) value {
 	if len(cmd.args) > 0 {
 		switch {
 		case filepath.Base(cmd.args[0]) == "ls":
 			var objs []map[string]any
-			for _, line := range strings.Fields(out) {
-				objs = append(objs, map[string]any{"name": line})
+			if lsLongFormat(cmd.args) {
+				for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+					if obj, ok := parseLsLine(line); ok {
+						objs = append(objs, obj)
+					}
+				}
+				if objs != nil {
+					return value{objs, out, "ls-entry"}
+				}
+			}
+			for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+				if line != "" {
+					objs = append(objs, map[string]any{"name": line})
+				}
 			}
 			return value{objs, out, "ls-entry"}
 		case filepath.Base(cmd.args[0]) == "git" && gitSubcommand(cmd.args) == "status" && gitStatusPorcelain(cmd.args):
