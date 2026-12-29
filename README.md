@@ -16,8 +16,19 @@ CASU_SHELL_DOCTOR=red ./casu-shell -c 'git push'   # refused, docs surfaced
 
 state via `CASU_SHELL_DOCTOR` (ok/red/unknown), `CASU_SHELL_TX` (open/none), table via `CASU_SHELL_TRANSITIONS` (default `~/workspace/casu/transitions.json`), log via `CASU_SHELL_LOG`.
 
-not login shell yet. posix completeness, js extension protocol, casu doctor/tx wiring are later slices.
 
 ## slice 2
 
 real casu state (`casu shell-state --json`: doctor red = unacknowledged error kinds, tx open from snapshots; 60s cache, env-fed state removed), conventions gates surface on state-changing commands, js extension protocol (`extensions/host.js` bun json-lines; enrichers/builtins declared in js, example `ps` enricher + `fields` builtin), posix completeness: functions, if/elif/else, for, while/until, subshell, group, command substitution `$(...)`/backticks, arithmetic `$((...))`, glob, test/[ ], break/return/shift/local, `${VAR:-default}`, `$?`.
+
+## slice 3
+
+heredoc (`<<`, `<<-` tab-strip, quoted delimiter = literal, unquoted = `$VAR`/`$(...)` expansion, multiple per line, compound `while read ... done <<EOF`), `case`/`esac` (glob patterns, `a|b` alternates, optional leading paren), `trap` (EXIT/INT/TERM/HUP/QUIT/USR1/USR2, list, `trap - SIG` remove, `trap '' SIG` ignore), job control (`&`, `jobs [-l]`, `fg`, `bg`, `wait`, `kill [-sig] %n|pid`, `$!`/`$$`; no process groups, so no tty foreground handoff), `exit`/`exec`/`read`/`command -v`/`type` builtins, interactive prompt (tty detection, `PS1` with `\w \u \h \$`, `PS2` continuation for heredoc/if/for/while/case/quotes/trailing operators; prompt on stderr, basic scanner line editing, no raw-mode history/arrows).
+
+`-c` contract: zero output pollution — no prompt/banner/recording noise on stdout, stderr only refusals/errors (conventions surfacing is interactive-only). missing transition table falls back to an embedded copy so a login shell never fails to start; root login (passwd home `/root`, workspace `/home/hatch`) resolves casu state/table/log via `/home/hatch`. login/interactive sources `~/.casu-shellrc` only, never bash rc/profile.
+
+```sh
+install/reinstall.sh   # idempotent: static build -> ~/.local/bin/casu-shell, /etc/shells, chsh (bootstraps go if missing)
+install/doctor.sh      # binary/shells/passwd + -c cleanliness + refusal checks (also: casu-shell --doctor)
+install/rollback.sh    # restore /bin/bash login shell (binary + shells entry kept)
+```

@@ -1,0 +1,134 @@
+#!/bin/sh
+# casu-shell canonical reinstall: idempotent, vm-replacement safe.
+# rebuild (static go) + install binary + /etc/shells entry + chsh.
+# /bin/bash stays in /etc/shells throughout: rollback always possible
+# via install/rollback.sh.
+#
+# overrides: CASU_SHELL_BIN, CASU_SHELL_USER, GO_VERSION.
+# flags: --no-chsh (build+install+shells only, leave login shell).
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_dir=$(dirname -- "$script_dir")
+
+if [ -n "${CASU_SHELL_BIN:-}" ]; then
+  bin=$CASU_SHELL_BIN
+elif [ -d /home/hatch ]; then
+  bin=/home/hatch/.local/bin/casu-shell
+else
+  bin=$HOME/.local/bin/casu-shell
+fi
+
+if [ -n "${CASU_SHELL_USER:-}" ]; then
+  target_user=$CASU_SHELL_USER
+elif [ "$(id -u)" = "0" ]; then
+  target_user=root
+else
+  target_user=$(id -un)
+fi
+
+no_chsh=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-chsh) no_chsh=1 ;;
+    *) echo "reinstall: unknown flag $arg" >&2; exit 2 ;;
+  esac
+done
+
+# --- find or bootstrap go ---
+go_bin=""
+for cand in "$(command -v go 2>/dev/null || true)" \
+            "$HOME/.local/go/bin/go" \
+            /home/hatch/.local/go/bin/go \
+            /usr/local/go/bin/go; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    go_bin=$cand
+    break
+  fi
+done
+if [ -z "$go_bin" ]; then
+  go_version=${GO_VERSION:-1.23.4}
+  case "$(uname -m)" in
+    x86_64) go_arch=amd64 ;;
+    aarch64|arm64) go_arch=arm64 ;;
+    *) echo "reinstall: unsupported arch $(uname -m) for go bootstrap" >&2; exit 1 ;;
+  esac
+  go_home=${HOME:-/home/hatch}
+  echo "reinstall: go not found, bootstrapping go$go_version to $go_home/.local/go"
+  tmp_tgz=$(mktemp /tmp/go.XXXXXX.tgz)
+  url="https://go.dev/dl/go${go_version}.linux-${go_arch}.tar.gz"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL -o "$tmp_tgz" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$tmp_tgz" "$url"
+  else
+    echo "reinstall: need curl or wget to bootstrap go" >&2
+    exit 1
+  fi
+  mkdir -p "$go_home/.local"
+  rm -rf "$go_home/.local/go"
+  tar -C "$go_home/.local" -xzf "$tmp_tgz"
+  rm -f "$tmp_tgz"
+  go_bin=$go_home/.local/go/bin/go
+fi
+echo "reinstall: using $go_bin ($("$go_bin" version))"
+
+# --- build static + install ---
+mkdir -p "$(dirname -- "$bin")"
+tmp_bin=$(mktemp "$(dirname -- "$bin")/.casu-shell.XXXXXX")
+trap 'rm -f "$tmp_bin"' EXIT
+(cd "$repo_dir" && CGO_ENABLED=0 "$go_bin" build -trimpath -ldflags '-s -w' -o "$tmp_bin" .)
+chmod 0755 "$tmp_bin"
+mv "$tmp_bin" "$bin"
+trap - EXIT
+echo "reinstall: installed $bin"
+
+# --- /etc/shells entry (keep /bin/bash) ---
+ensure_shells_entry() {
+  entry=$1
+  if grep -qx "$entry" /etc/shells 2>/dev/null; then
+    return 0
+  fi
+  if [ -w /etc/shells ]; then
+    echo "$entry" >> /etc/shells
+  elif command -v sudo >/dev/null 2>&1; then
+    echo "$entry" | sudo tee -a /etc/shells >/dev/null
+  else
+    echo "reinstall: cannot write /etc/shells (need root/sudo) for $entry" >&2
+    return 1
+  fi
+  echo "reinstall: added $entry to /etc/shells"
+}
+[ -x /bin/bash ] && ensure_shells_entry /bin/bash
+ensure_shells_entry "$bin"
+
+# --- chsh ---
+current_shell=$(awk -F: -v u="$target_user" '$1==u{print $7}' /etc/passwd)
+if [ "$no_chsh" = "1" ]; then
+  echo "reinstall: --no-chsh, login shell for $target_user stays $current_shell"
+elif [ "$current_shell" = "$bin" ]; then
+  echo "reinstall: login shell for $target_user already $bin"
+else
+  if command -v chsh >/dev/null 2>&1 && chsh -s "$bin" "$target_user" 2>/dev/null; then
+    :
+  elif command -v usermod >/dev/null 2>&1; then
+    usermod -s "$bin" "$target_user"
+  else
+    echo "reinstall: chsh/usermod unavailable or failed" >&2
+    exit 1
+  fi
+  new_shell=$(awk -F: -v u="$target_user" '$1==u{print $7}' /etc/passwd)
+  if [ "$new_shell" != "$bin" ]; then
+    echo "reinstall: chsh did not take: $target_user shell=$new_shell" >&2
+    exit 1
+  fi
+  echo "reinstall: login shell for $target_user: $current_shell -> $bin"
+fi
+
+# --- verify ---
+if [ "$no_chsh" = "1" ]; then
+  CASU_SHELL_BIN=$bin "$bin" -c 'echo casu-shell-ok'
+else
+  CASU_SHELL_BIN=$bin CASU_SHELL_USER=$target_user "$script_dir/doctor.sh"
+fi
+echo "reinstall: done. rollback: $script_dir/rollback.sh"

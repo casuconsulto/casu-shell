@@ -11,10 +11,11 @@ import (
 
 // js extension protocol: enrichers/builtins declared in js under
 // extensions/, served by a bun subprocess speaking json-lines:
-//   -> {"op":"list"} {"op":"enrich","command","args","text"}
-//      {"op":"builtin","name","args","input":{objects,text}}
-//   <- {"enrichers":[cmd...],"builtins":[name...]}
-//      {"objects":[...],"kind":"..."} | {"objects","text","exit"} | {"error"}
+//
+//	-> {"op":"list"} {"op":"enrich","command","args","text"}
+//	   {"op":"builtin","name","args","input":{objects,text}}
+//	<- {"enrichers":[cmd...],"builtins":[name...]}
+//	   {"objects":[...],"kind":"..."} | {"objects","text","exit"} | {"error"}
 type extHost struct {
 	mu        sync.Mutex
 	cmd       *exec.Cmd
@@ -36,8 +37,7 @@ func (sh *shell) extensions() *extHost {
 		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, "host.js")); err != nil {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, "workspace/casu-shell/extensions")
+		dir = filepath.Join(effectiveHome(), "workspace/casu-shell/extensions")
 	}
 	h := &extHost{enrichers: map[string]bool{}, builtins: map[string]bool{}}
 	sh.ext = h

@@ -4,7 +4,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +16,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -122,10 +123,12 @@ func expandAt(s string) (string, int) {
 }
 
 type command struct {
-	env      map[string]string
-	args     []string
-	redirect map[string]string // > >> < 2>
-	mergeErr bool
+	env        map[string]string
+	args       []string
+	redirect   map[string]string // > >> < 2>
+	mergeErr   bool
+	heredoc    string
+	hasHeredoc bool
 }
 type pipeline struct{ cmds []*command }
 type sequence struct {
@@ -248,18 +251,56 @@ type transitionTable struct {
 	DefaultValid bool `json:"default_valid"`
 }
 
-func loadTable() (*transitionTable, error) {
-	path := os.Getenv("CASU_SHELL_TRANSITIONS")
-	if path == "" {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, "workspace/casu/transitions.json")
+// effectiveHome: $HOME normally; if it has no casu checkout but
+// /home/hatch does (root login shell, passwd home /root, workspace
+// /home/hatch), use /home/hatch so state/table/log resolve.
+func effectiveHome() string {
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		home = os.Getenv("HOME")
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+	if _, err := os.Stat(filepath.Join(home, "workspace/casu/transitions.json")); err == nil {
+		return home
+	}
+	if _, err := os.Stat("/home/hatch/workspace/casu/transitions.json"); err == nil {
+		return "/home/hatch"
+	}
+	return home
+}
+
+// embedded fallback mirrors casu transitions.json v1. used only when
+// no table file is found: a login shell must start even if the casu
+// checkout is gone; refusal semantics stay (doctor unknown => write
+// valid, git-push/ssh/deploy/dns/rm refused without ok+open).
+const fallbackTableJSON = `{"classes":{"deploy":{"doc":"kb/conventions-deploy.md","state_changing":true},"dns":{"doc":"kb/dns.md","state_changing":true},"git-push":{"doc":"kb/conventions-git-ssh.md","state_changing":true},"read":{"doc":"kb/conventions-process.md","state_changing":false},"rm":{"doc":"kb/conventions-process.md","state_changing":true},"ssh":{"doc":"kb/conventions-git-ssh.md","state_changing":true},"write":{"doc":"kb/conventions-process.md","state_changing":true}},"default_valid":false,"transitions":[{"class":"read","doctor":"*","tx":"*","valid":true},{"class":"write","doctor":"ok","tx":"*","valid":true},{"class":"write","doctor":"unknown","tx":"*","valid":true},{"class":"write","doctor":"red","tx":"*","valid":false},{"class":"git-push","doctor":"ok","tx":"open","valid":true},{"class":"ssh","doctor":"ok","tx":"open","valid":true},{"class":"deploy","doctor":"ok","tx":"open","valid":true},{"class":"dns","doctor":"ok","tx":"open","valid":true},{"class":"rm","doctor":"ok","tx":"open","valid":true}]}`
+
+func loadTable() (*transitionTable, error) {
+	if path := os.Getenv("CASU_SHELL_TRANSITIONS"); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		var t transitionTable
+		return &t, json.Unmarshal(b, &t)
+	}
+	candidates := []string{
+		filepath.Join(effectiveHome(), "workspace/casu/transitions.json"),
+		"/home/hatch/workspace/casu/transitions.json",
+	}
+	if exe, err := os.Executable(); err == nil {
+		// ~/.local/bin/casu-shell -> ~/workspace/casu/transitions.json
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "..", "..", "workspace/casu/transitions.json"))
+	}
+	for _, path := range candidates {
+		if b, err := os.ReadFile(path); err == nil {
+			var t transitionTable
+			if json.Unmarshal(b, &t) == nil {
+				return &t, nil
+			}
+		}
 	}
 	var t transitionTable
-	return &t, json.Unmarshal(b, &t)
+	return &t, json.Unmarshal([]byte(fallbackTableJSON), &t)
 }
 
 func (t *transitionTable) validate(class, doctor, tx string) (bool, string) {
@@ -359,8 +400,7 @@ func enrich(cmd *command, out string) value {
 func record(entry map[string]any) {
 	path := os.Getenv("CASU_SHELL_LOG")
 	if path == "" {
-		home, _ := os.UserHomeDir()
-		path = filepath.Join(home, ".local/share/casu-shell/history.jsonl")
+		path = filepath.Join(effectiveHome(), ".local/share/casu-shell/history.jsonl")
 	}
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -375,26 +415,34 @@ func record(entry map[string]any) {
 // ---------- executor ----------
 
 type shell struct {
-	table      *transitionTable
-	doctor     string
-	tx         string
-	stdout     io.Writer
-	stderr     io.Writer
-	vars       map[string]string
-	funcs      map[string]node
-	positional []string
-	lastExit   int
-	breakFlag  bool
-	returnFlag bool
-	surfaced   map[string]bool
-	ext        *extHost
-	depth      int
+	table        *transitionTable
+	doctor       string
+	tx           string
+	stdout       io.Writer
+	stderr       io.Writer
+	vars         map[string]string
+	funcs        map[string]node
+	positional   []string
+	lastExit     int
+	breakFlag    bool
+	returnFlag   bool
+	surfaced     map[string]bool
+	ext          *extHost
+	depth        int
+	interactive  bool
+	zero         string
+	traps        map[string]string
+	trapMu       *sync.Mutex
+	exitFlag     bool
+	exitCode     int
+	jobs         *jobTable
+	lastBgID     int
+	jobRef       *job
+	pendingStdin string
+	lastReadSrc  string
 }
 
-func (sh *shell) runLine(line string) int {
-	if strings.TrimSpace(line) == "" {
-		return sh.lastExit
-	}
+func (sh *shell) ensureInit() {
 	if sh.vars == nil {
 		sh.vars = map[string]string{}
 	}
@@ -404,6 +452,28 @@ func (sh *shell) runLine(line string) int {
 	if sh.surfaced == nil {
 		sh.surfaced = map[string]bool{}
 	}
+	if sh.traps == nil {
+		sh.traps = map[string]string{}
+	}
+	if sh.trapMu == nil {
+		sh.trapMu = &sync.Mutex{}
+	}
+	if sh.jobs == nil {
+		sh.jobs = &jobTable{}
+	}
+	if sh.stdout == nil {
+		sh.stdout = os.Stdout
+	}
+	if sh.stderr == nil {
+		sh.stderr = os.Stderr
+	}
+}
+
+func (sh *shell) runLine(line string) int {
+	if strings.TrimSpace(line) == "" {
+		return sh.lastExit
+	}
+	sh.ensureInit()
 	prog, err := parseProgram(line)
 	if err != nil {
 		fmt.Fprintln(sh.stderr, "casu-shell:", err)
@@ -412,6 +482,9 @@ func (sh *shell) runLine(line string) int {
 	sh.depth++
 	_, exit := prog.exec(sh, value{nil, "", "text"})
 	sh.depth--
+	if sh.exitFlag {
+		exit = sh.exitCode
+	}
 	sh.lastExit = exit
 	return exit
 }
@@ -429,6 +502,13 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 		}
 	}
 	cmd := &command{env: map[string]string{}, args: args, redirect: redir, mergeErr: sn.merge}
+	if sn.heredoc != nil {
+		cmd.heredoc = sh.heredocText(sn.heredoc)
+		cmd.hasHeredoc = true
+		if in.objects == nil && in.text == "" {
+			in = value{nil, cmd.heredoc, "text"}
+		}
+	}
 	for len(cmd.args) > 0 {
 		if k, v, ok := strings.Cut(cmd.args[0], "="); ok && validName(k) {
 			cmd.env[k] = v
@@ -476,6 +556,54 @@ func (sh *shell) emit(cmd *command, out value) {
 		return
 	}
 	fmt.Fprint(sh.stdout, text)
+}
+
+func isBuiltin(name string) bool {
+	switch name {
+	case "cd", "export", "pwd", "echo", "break", "return", "shift", "local",
+		"declare", "typeset", "set", "test", "[", "true", "false", "count",
+		"json", "where", "trap", "jobs", "fg", "bg", "wait", "kill", "exit",
+		"exec", "command", "type", "alias", "unalias", "umask", "hash",
+		"readonly", "read", "eval", ".", "source":
+		return true
+	}
+	return false
+}
+
+// read [var...]: one line from heredoc/pipeline stdin, split on blanks.
+func (sh *shell) readBuiltin(args []string, in value) (value, int) {
+	var vars []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		vars = append(vars, a)
+	}
+	if len(vars) == 0 {
+		vars = []string{"REPLY"}
+	}
+	src := sh.pendingStdin
+	if src == "" && in.text != "" && in.text != sh.lastReadSrc {
+		src = in.text
+		sh.lastReadSrc = in.text
+	}
+	if src == "" {
+		sh.lastReadSrc = ""
+		return value{nil, "", "text"}, 1
+	}
+	line, rest, _ := strings.Cut(src, "\n")
+	sh.pendingStdin = rest
+	fields := strings.Fields(line)
+	for i, v := range vars {
+		if i == len(vars)-1 && len(fields) > i {
+			sh.vars[v] = strings.Join(fields[i:], " ")
+		} else if i < len(fields) {
+			sh.vars[v] = fields[i]
+		} else {
+			sh.vars[v] = ""
+		}
+	}
+	return value{nil, "", "text"}, 0
 }
 
 func (sh *shell) execCmd(cmd *command, in value) (value, int) {
@@ -547,12 +675,93 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		return value{nil, "", "text"}, 0
 	case "set":
 		return value{nil, "", "text"}, 0
+	case "eval":
+		return value{nil, "", "text"}, sh.runLine(strings.Join(cmd.args[1:], " "))
+	case ".", "source":
+		if len(cmd.args) < 2 {
+			return value{nil, "", "text"}, 1
+		}
+		b, err := os.ReadFile(cmd.args[1])
+		if err != nil {
+			fmt.Fprintln(sh.stderr, "source:", err)
+			return value{nil, "", "text"}, 1
+		}
+		return value{nil, "", "text"}, sh.runLine(string(b))
 	case "test", "[":
 		return value{nil, "", "text"}, testBuiltin(cmd.args[1:])
 	case "true":
 		return value{nil, "", "text"}, 0
 	case "false":
 		return value{nil, "", "text"}, 1
+	case "trap":
+		return sh.trapBuiltin(cmd.args[1:])
+	case "jobs":
+		return sh.jobsBuiltin(cmd.args[1:])
+	case "fg":
+		return sh.fgBuiltin(cmd.args[1:])
+	case "bg":
+		return sh.bgBuiltin(cmd.args[1:])
+	case "wait":
+		return sh.waitBuiltin(cmd.args[1:])
+	case "kill":
+		return sh.killBuiltin(cmd.args[1:])
+	case "exit":
+		sh.exitFlag = true
+		sh.exitCode = sh.lastExit
+		if len(cmd.args) > 1 {
+			if n, err := strconv.Atoi(cmd.args[1]); err == nil {
+				sh.exitCode = n
+			}
+		}
+		return value{nil, "", "text"}, sh.exitCode
+	case "exec":
+		if len(cmd.args) < 2 {
+			return value{nil, "", "text"}, 0
+		}
+		path, err := exec.LookPath(cmd.args[1])
+		if err != nil {
+			fmt.Fprintln(sh.stderr, "exec:", err)
+			return value{nil, "", "text"}, 127
+		}
+		sh.runExitTrap()
+		syscall.Exec(path, cmd.args[1:], os.Environ())
+		return value{nil, "", "text"}, 127
+	case "command":
+		args := cmd.args[1:]
+		if len(args) > 0 && args[0] == "-v" {
+			if len(args) < 2 {
+				return value{nil, "", "text"}, 1
+			}
+			if isBuiltin(args[1]) {
+				return value{nil, args[1] + "\n", "text"}, 0
+			}
+			if path, err := exec.LookPath(args[1]); err == nil {
+				return value{nil, path + "\n", "text"}, 0
+			}
+			return value{nil, "", "text"}, 1
+		}
+		if len(args) == 0 {
+			return value{nil, "", "text"}, 0
+		}
+		sub := *cmd
+		sub.args = args
+		return sh.execCmd(&sub, in)
+	case "type":
+		if len(cmd.args) < 2 {
+			return value{nil, "", "text"}, 1
+		}
+		if isBuiltin(cmd.args[1]) {
+			return value{nil, cmd.args[1] + " is a shell builtin\n", "text"}, 0
+		}
+		if path, err := exec.LookPath(cmd.args[1]); err == nil {
+			return value{nil, cmd.args[1] + " is " + path + "\n", "text"}, 0
+		}
+		fmt.Fprintf(sh.stderr, "type: %s: not found\n", cmd.args[1])
+		return value{nil, "", "text"}, 1
+	case "alias", "unalias", "umask", "hash", "readonly":
+		return value{nil, "", "text"}, 0
+	case "read":
+		return sh.readBuiltin(cmd.args[1:], in)
 	case "count":
 		n := 0
 		if in.objects != nil {
@@ -587,7 +796,9 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		env = append(env, k+"="+v)
 	}
 	c.Env = env
-	if target, ok := cmd.redirect["<"]; ok {
+	if cmd.hasHeredoc {
+		c.Stdin = strings.NewReader(cmd.heredoc)
+	} else if target, ok := cmd.redirect["<"]; ok {
 		if b, err := os.ReadFile(target); err == nil {
 			c.Stdin = bytes.NewReader(b)
 		}
@@ -607,7 +818,13 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 	} else {
 		c.Stderr = &stderr
 	}
-	err := c.Run()
+	err := c.Start()
+	if err == nil {
+		if sh.jobRef != nil {
+			sh.jobRef.setProc(c.Process)
+		}
+		err = c.Wait()
+	}
 	if stderr.Len() > 0 {
 		fmt.Fprint(sh.stderr, stderr.String())
 	}
@@ -615,6 +832,13 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			code = ee.ExitCode()
+			if code < 0 {
+				if ws, ok := ee.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					code = 128 + int(ws.Signal())
+				} else {
+					code = 1
+				}
+			}
 		} else {
 			fmt.Fprintln(sh.stderr, "casu-shell:", err)
 			code = 127
@@ -627,6 +851,59 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 	return enrich(cmd, stdout.String()), code
 }
 
+// doctorCheck verifies binary/shells/passwd for the installed shell.
+func doctorCheck() int {
+	exe, _ := os.Executable()
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	user := os.Getenv("CASU_SHELL_USER")
+	if user == "" {
+		user = "root"
+	}
+	fail := 0
+	check := func(name string, ok bool, detail string) {
+		status := "ok"
+		if !ok {
+			status = "FAIL"
+			fail++
+		}
+		fmt.Printf("%s %s %s\n", status, name, detail)
+	}
+	info, err := os.Stat(exe)
+	check("binary", err == nil && info.Mode()&0o111 != 0, exe)
+	shells, _ := os.ReadFile("/etc/shells")
+	inShells := false
+	bashInShells := false
+	for _, line := range strings.Split(string(shells), "\n") {
+		if strings.TrimSpace(line) == exe {
+			inShells = true
+		}
+		if strings.TrimSpace(line) == "/bin/bash" {
+			bashInShells = true
+		}
+	}
+	check("shells-entry", inShells, exe+" in /etc/shells")
+	_, bashErr := os.Stat("/bin/bash")
+	check("rollback-shell", bashErr == nil && bashInShells, "/bin/bash present and in /etc/shells")
+	passwd, _ := os.ReadFile("/etc/passwd")
+	loginShell := ""
+	for _, line := range strings.Split(string(passwd), "\n") {
+		fields := strings.Split(line, ":")
+		if len(fields) >= 7 && fields[0] == user {
+			loginShell = fields[6]
+		}
+	}
+	check("passwd-login-shell", loginShell == exe, user+" shell="+loginShell)
+	// smoke: -c stdout must be exactly the command output
+	out, err := exec.Command(exe, "-c", "echo casu-shell-ok").Output()
+	check("smoke-c", err == nil && string(out) == "casu-shell-ok\n", fmt.Sprintf("stdout=%q", string(out)))
+	if fail > 0 {
+		return 1
+	}
+	return 0
+}
+
 func main() {
 	table, err := loadTable()
 	if err != nil {
@@ -636,9 +913,113 @@ func main() {
 	st := fetchState()
 	sh := &shell{table: table, doctor: st.Doctor, tx: st.Tx, stdout: os.Stdout, stderr: os.Stderr,
 		vars: map[string]string{}, funcs: map[string]node{}, surfaced: map[string]bool{}}
+	sh.ensureInit()
+	// ensure ~/.local/bin on PATH for login use
+	if home := effectiveHome(); home != "" {
+		localBin := filepath.Join(home, ".local/bin")
+		if !strings.Contains(":"+os.Getenv("PATH")+":", ":"+localBin+":") {
+			os.Setenv("PATH", localBin+":"+os.Getenv("PATH"))
+		}
+	}
 	args := os.Args[1:]
-	if len(args) >= 2 && args[0] == "-c" {
-		os.Exit(sh.runLine(args[1]))
+	login := strings.HasPrefix(filepath.Base(os.Args[0]), "-")
+	interactive := false
+	// flag parsing: -c cmd [name args...], -l/--login, -i, --doctor,
+	// --version; bash-compat flags accepted (-e -u -x -s -o opt) so a
+	// login invocation never dies on an unfamiliar flag.
+	for len(args) > 0 {
+		a := args[0]
+		switch {
+		case a == "--doctor":
+			os.Exit(doctorCheck())
+		case a == "--version" || a == "-V":
+			fmt.Println("casu-shell slice3")
+			os.Exit(0)
+		case a == "-h" || a == "--help":
+			fmt.Println("usage: casu-shell [-l] [-i] [-c command [name args...]] [script args...] | --doctor")
+			os.Exit(0)
+		case a == "-c":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "casu-shell: -c requires a command")
+				os.Exit(2)
+			}
+			sh.interactive = interactive
+			if len(args) > 2 {
+				sh.zero = args[2]
+				sh.positional = args[3:]
+			}
+			// -c: zero pollution. no prompt/banner; conventions and
+			// recording never touch stdout, stderr only refusals.
+			os.Exit(sh.finish(sh.runLine(args[1])))
+		case a == "-l" || a == "--login":
+			login = true
+			args = args[1:]
+		case a == "-i":
+			interactive = true
+			args = args[1:]
+		case a == "-s" || a == "-e" || a == "-u" || a == "-x" || a == "--noprofile" || a == "--norc":
+			args = args[1:]
+		case a == "-o":
+			args = args[1:]
+			if len(args) > 0 {
+				args = args[1:]
+			}
+		case a == "--":
+			args = args[1:]
+			goto scriptOrStdin
+		case strings.HasPrefix(a, "-") && len(a) > 1 && !strings.Contains(a, "/"):
+			// combined short flags, e.g. -lc, -ic, -li
+			consumed := true
+			for i := 1; i < len(a); i++ {
+				switch a[i] {
+				case 'l':
+					login = true
+				case 'i':
+					interactive = true
+				case 'e', 'u', 'x', 's':
+				case 'c':
+					// rest of arg or next arg is the command
+					var cmdStr string
+					var rest []string
+					if i+1 < len(a) {
+						cmdStr = a[i+1:]
+						rest = args[1:]
+					} else if len(args) > 1 {
+						cmdStr = args[1]
+						rest = args[2:]
+					} else {
+						fmt.Fprintln(os.Stderr, "casu-shell: -c requires a command")
+						os.Exit(2)
+					}
+					sh.interactive = interactive
+					if len(rest) > 0 {
+						sh.zero = rest[0]
+						sh.positional = rest[1:]
+					}
+					os.Exit(sh.finish(sh.runLine(cmdStr)))
+				default:
+					consumed = false
+				}
+			}
+			if !consumed {
+				fmt.Fprintf(os.Stderr, "casu-shell: unknown option %s\n", a)
+				os.Exit(2)
+			}
+			args = args[1:]
+		default:
+			goto scriptOrStdin
+		}
+	}
+scriptOrStdin:
+	if login || interactive {
+		// source our own rc only, never bash rc/profile (pollution +
+		// bashisms). missing rc is fine.
+		for _, rc := range []string{filepath.Join(effectiveHome(), ".casu-shellrc")} {
+			if b, err := os.ReadFile(rc); err == nil {
+				sh.runLine(string(b))
+				sh.exitFlag = false
+			}
+		}
 	}
 	if len(args) >= 1 {
 		b, err := os.ReadFile(args[0])
@@ -646,14 +1027,19 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		os.Exit(sh.runLine(string(b)))
+		sh.zero = args[0]
+		sh.positional = args[1:]
+		os.Exit(sh.finish(sh.runLine(string(b))))
 	}
-	sc := bufio.NewScanner(os.Stdin)
-	exit := 0
-	for sc.Scan() {
-		exit = sh.runLine(sc.Text())
+	if interactive || isTTY(os.Stdin) {
+		os.Exit(sh.finish(sh.runInteractive(os.Stdin, os.Stderr)))
 	}
-	os.Exit(exit)
+	// piped stdin: whole program at once (heredocs/multiline intact)
+	b, _ := io.ReadAll(os.Stdin)
+	if len(strings.TrimSpace(string(b))) == 0 {
+		os.Exit(sh.finish(0))
+	}
+	os.Exit(sh.finish(sh.runLine(string(b))))
 }
 
 func testBuiltin(args []string) int {

@@ -23,8 +23,7 @@ func casuCLI() []string {
 	if v := os.Getenv("CASU_SHELL_CASU_CMD"); v != "" {
 		return strings.Fields(v)
 	}
-	home, _ := os.UserHomeDir()
-	return []string{"node", filepath.Join(home, "workspace/casu/src/casu.js")}
+	return []string{"node", filepath.Join(effectiveHome(), "workspace/casu/src/casu.js")}
 }
 
 func fetchState() casuState {
@@ -37,8 +36,7 @@ func fetchState() casuState {
 		}
 		return casuState{Doctor: "unknown", Tx: "none"}
 	}
-	home, _ := os.UserHomeDir()
-	cache := filepath.Join(home, ".cache/casu-shell/state.json")
+	cache := filepath.Join(effectiveHome(), ".cache/casu-shell/state.json")
 	if info, err := os.Stat(cache); err == nil && time.Since(info.ModTime()) < 60*time.Second {
 		if b, err := os.ReadFile(cache); err == nil {
 			var st casuState
@@ -68,6 +66,11 @@ var classConventions = map[string]string{
 
 // conventions surface on state-changing commands, once per class per process.
 func (sh *shell) surfaceConventions(class string) {
+	// -c contract: stderr only refusals. conventions surface in
+	// interactive sessions (or explicit opt-in) only.
+	if !sh.interactive && os.Getenv("CASU_SHELL_CONVENTIONS") != "1" {
+		return
+	}
 	typ, ok := classConventions[class]
 	if !ok || sh.surfaced[class] {
 		return

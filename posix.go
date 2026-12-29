@@ -39,7 +39,7 @@ func rlex(s string) ([]rtok, error) {
 			continue
 		}
 		matched := false
-		for _, op := range []string{"&&", "||", ">>", "2>&1", "2>", "|", ">", "<", "(", ")", "{", "}"} {
+		for _, op := range []string{"&&", "||", "&>>", "&>", ">>", "2>&1", "2>", "|", ">", "<", "(", ")", "{", "}", "&"} {
 			if strings.HasPrefix(s[i:], op) {
 				// { } only operators as standalone-ish
 				toks = append(toks, rtok{"op", op})
@@ -54,7 +54,7 @@ func rlex(s string) ([]rtok, error) {
 		start := i
 		for i < len(s) {
 			c = s[i]
-			if c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '|' || c == '<' || c == '>' || c == '(' || c == ')' {
+			if c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '|' || c == '<' || c == '>' || c == '(' || c == ')' || c == '&' {
 				break
 			}
 			if c == '\'' {
@@ -127,9 +127,10 @@ type andOrNode struct {
 }
 type pipeNode struct{ stages []node }
 type simpleNode struct {
-	words []string
-	redir map[string]string
-	merge bool
+	words   []string
+	redir   map[string]string
+	merge   bool
+	heredoc *heredocSpec
 }
 type ifNode struct {
 	cond, then, els node
@@ -151,8 +152,9 @@ type subshellNode struct{ body node }
 type groupNode struct{ body node }
 
 type parser struct {
-	toks []rtok
-	pos  int
+	toks     []rtok
+	pos      int
+	heredocs []heredocSpec
 }
 
 func (p *parser) peek() (rtok, bool) {
@@ -177,11 +179,15 @@ func (p *parser) skipSemis() {
 }
 
 func parseProgram(s string) (node, error) {
-	toks, err := rlex(s)
+	clean, heredocs, err := extractHeredocs(s)
 	if err != nil {
 		return nil, err
 	}
-	p := &parser{toks: toks}
+	toks, err := rlex(clean)
+	if err != nil {
+		return nil, err
+	}
+	p := &parser{toks: toks, heredocs: heredocs}
 	n := p.parseList(nil)
 	if p.pos < len(p.toks) {
 		return nil, fmt.Errorf("unexpected token %q", p.toks[p.pos].val)
@@ -194,7 +200,7 @@ func (p *parser) parseList(stopWords map[string]bool) node {
 	p.skipSemis()
 	for {
 		t, ok := p.peek()
-		if !ok || (t.kind == "op" && (t.val == ")" || t.val == "}")) {
+		if !ok || (t.kind == "op" && (t.val == ")" || t.val == "}" || t.val == ";;")) {
 			break
 		}
 		if t.kind == "word" && stopWords[t.val] {
@@ -219,10 +225,15 @@ func (p *parser) parseAndOr() node {
 			n  node
 		}{op, p.parsePipeline()})
 	}
+	var result node = n
 	if len(n.rest) == 0 {
-		return n.first
+		result = n.first
 	}
-	return n
+	if p.isOp("&") {
+		p.next()
+		return &bgNode{body: result, repr: nodeRepr(result)}
+	}
+	return result
 }
 
 func (p *parser) parsePipeline() node {
@@ -238,7 +249,55 @@ func (p *parser) parsePipeline() node {
 	return &pipeNode{stages}
 }
 
+// parseCommand: primary plus trailing redirects on compound commands
+// (while ... done <<EOF, { ...; } >file). simple commands handle
+// their own redirects in parsePrimary.
 func (p *parser) parseCommand() node {
+	n := p.parsePrimary()
+	if _, isSimple := n.(*simpleNode); isSimple {
+		return n
+	}
+	redir := map[string]string{}
+	merge := false
+	var heredoc *heredocSpec
+	for {
+		t, ok := p.peek()
+		if !ok || t.kind != "op" {
+			break
+		}
+		if t.val == ">" || t.val == ">>" || t.val == "<" || t.val == "2>" || t.val == "&>" || t.val == "&>>" {
+			op := p.next().val
+			if op == "&>" {
+				op, merge = ">", true
+			}
+			if op == "&>>" {
+				op, merge = ">>", true
+			}
+			if _, ok := p.peek(); ok {
+				target := p.next().val
+				if idx, isHD := heredocIndex(target); isHD && idx < len(p.heredocs) {
+					spec := p.heredocs[idx]
+					heredoc = &spec
+				} else {
+					redir[op] = target
+				}
+			}
+			continue
+		}
+		if t.val == "2>&1" {
+			p.next()
+			merge = true
+			continue
+		}
+		break
+	}
+	if len(redir) == 0 && heredoc == nil && !merge {
+		return n
+	}
+	return &redirNode{body: n, redir: redir, merge: merge, heredoc: heredoc}
+}
+
+func (p *parser) parsePrimary() node {
 	// function definition: name ( ) body
 	if t, ok := p.peek(); ok && t.kind == "word" && validName(t.val) &&
 		p.pos+2 < len(p.toks) && p.toks[p.pos+1].val == "(" && p.toks[p.pos+2].val == ")" {
@@ -247,6 +306,52 @@ func (p *parser) parseCommand() node {
 		p.next()
 		p.skipSemis()
 		return &funcDefNode{name, p.parseCommand()}
+	}
+	if p.isWord("case") {
+		p.next()
+		word := ""
+		if t, ok := p.peek(); ok {
+			word = p.next().val
+			_ = t
+		}
+		p.skipSemis()
+		if p.isWord("in") {
+			p.next()
+		}
+		p.skipSemis()
+		cn := &caseNode{word: word}
+		for !p.isWord("esac") {
+			if _, ok := p.peek(); !ok {
+				break
+			}
+			if p.isOp("(") {
+				p.next()
+			}
+			var patterns []string
+			for {
+				if t, ok := p.peek(); ok && t.kind == "word" {
+					patterns = append(patterns, p.next().val)
+				}
+				if p.isOp("|") {
+					p.next()
+					continue
+				}
+				break
+			}
+			if p.isOp(")") {
+				p.next()
+			}
+			body := p.parseList(map[string]bool{"esac": true})
+			cn.arms = append(cn.arms, caseArm{patterns, body})
+			if p.isOp(";;") {
+				p.next()
+			}
+			p.skipSemis()
+		}
+		if p.isWord("esac") {
+			p.next()
+		}
+		return cn
 	}
 	if p.isWord("if") {
 		p.next()
@@ -331,11 +436,22 @@ func (p *parser) parseCommand() node {
 			sn.words = append(sn.words, p.next().val)
 			continue
 		}
-		if t.val == ">" || t.val == ">>" || t.val == "<" || t.val == "2>" {
+		if t.val == ">" || t.val == ">>" || t.val == "<" || t.val == "2>" || t.val == "&>" || t.val == "&>>" {
 			op := p.next().val
-			if nt, ok := p.peek(); ok {
-				sn.redir[op] = p.next().val
-				_ = nt
+			if op == "&>" {
+				op, sn.merge = ">", true
+			}
+			if op == "&>>" {
+				op, sn.merge = ">>", true
+			}
+			if _, ok := p.peek(); ok {
+				target := p.next().val
+				if idx, isHD := heredocIndex(target); isHD && idx < len(p.heredocs) {
+					spec := p.heredocs[idx]
+					sn.heredoc = &spec
+				} else {
+					sn.redir[op] = target
+				}
 			}
 			continue
 		}
@@ -354,6 +470,25 @@ func (p *parser) parseCommand() node {
 func (sh *shell) varGet(name string) string {
 	if name == "?" {
 		return strconv.Itoa(sh.lastExit)
+	}
+	if name == "$" {
+		return strconv.Itoa(os.Getpid())
+	}
+	if name == "!" {
+		sh.ensureInit()
+		if j := sh.jobs.get(sh.lastBgID); j != nil && j.pid() > 0 {
+			return strconv.Itoa(j.pid())
+		}
+		if sh.lastBgID > 0 {
+			return strconv.Itoa(sh.lastBgID)
+		}
+		return ""
+	}
+	if name == "0" {
+		if sh.zero != "" {
+			return sh.zero
+		}
+		return "casu-shell"
 	}
 	if name == "#" {
 		return strconv.Itoa(len(sh.positional))
@@ -480,7 +615,7 @@ func (sh *shell) expandDollar(s string) (string, int) {
 			return sh.varGet(inner), j + 1
 		}
 	}
-	if len(s) > 1 && (s[1] == '?' || s[1] == '#' || s[1] == '@' || s[1] == '*') {
+	if len(s) > 1 && (s[1] == '?' || s[1] == '#' || s[1] == '@' || s[1] == '*' || s[1] == '$' || s[1] == '!' || s[1] == '0') {
 		return sh.varGet(string(s[1])), 2
 	}
 	i := 1
@@ -507,7 +642,7 @@ func (n *listNode) exec(sh *shell, in value) (value, int) {
 	var out value
 	exit := 0
 	for _, item := range n.items {
-		if sh.breakFlag || sh.returnFlag {
+		if sh.breakFlag || sh.returnFlag || sh.exitFlag {
 			break
 		}
 		out, exit = item.exec(sh, in)
@@ -611,9 +746,11 @@ func (n *subshellNode) exec(sh *shell, in value) (value, int) {
 	for k, v := range sh.vars {
 		vars[k] = v
 	}
+	savedExit, savedCode := sh.exitFlag, sh.exitCode
 	out, code := n.body.exec(sh, in)
 	os.Chdir(cwd)
 	sh.vars = vars
+	sh.exitFlag, sh.exitCode = savedExit, savedCode
 	return out, code
 }
 func (n *groupNode) exec(sh *shell, in value) (value, int) { return n.body.exec(sh, in) }
@@ -625,18 +762,41 @@ func (n *simpleNode) exec(sh *shell, in value) (value, int) {
 func (sh *shell) arith(expr string) int {
 	pos := 0
 	var parseExpr func() int
-	skip := func() { for pos < len(expr) && expr[pos] == ' ' { pos++ } }
+	skip := func() {
+		for pos < len(expr) && expr[pos] == ' ' {
+			pos++
+		}
+	}
 	var parseFactor func() int
 	parseFactor = func() int {
 		skip()
-		if pos >= len(expr) { return 0 }
-		if expr[pos] == '(' { pos++; v := parseExpr(); skip(); if pos < len(expr) && expr[pos] == ')' { pos++ }; return v }
-		if expr[pos] == '-' { pos++; return -parseFactor() }
-		if expr[pos] == '$' { pos++ }
+		if pos >= len(expr) {
+			return 0
+		}
+		if expr[pos] == '(' {
+			pos++
+			v := parseExpr()
+			skip()
+			if pos < len(expr) && expr[pos] == ')' {
+				pos++
+			}
+			return v
+		}
+		if expr[pos] == '-' {
+			pos++
+			return -parseFactor()
+		}
+		if expr[pos] == '$' {
+			pos++
+		}
 		start := pos
-		for pos < len(expr) && (expr[pos] == '_' || expr[pos] >= 'a' && expr[pos] <= 'z' || expr[pos] >= 'A' && expr[pos] <= 'Z' || expr[pos] >= '0' && expr[pos] <= '9') { pos++ }
+		for pos < len(expr) && (expr[pos] == '_' || expr[pos] >= 'a' && expr[pos] <= 'z' || expr[pos] >= 'A' && expr[pos] <= 'Z' || expr[pos] >= '0' && expr[pos] <= '9') {
+			pos++
+		}
 		tok := expr[start:pos]
-		if n, err := strconv.Atoi(tok); err == nil { return n }
+		if n, err := strconv.Atoi(tok); err == nil {
+			return n
+		}
 		n, _ := strconv.Atoi(sh.varGet(tok))
 		return n
 	}
@@ -644,28 +804,64 @@ func (sh *shell) arith(expr string) int {
 		v := parseFactor()
 		for {
 			skip()
-			if pos >= len(expr) { return v }
+			if pos >= len(expr) {
+				return v
+			}
 			op := expr[pos]
-			if op != '*' && op != '/' && op != '%' { return v }
+			if op != '*' && op != '/' && op != '%' {
+				return v
+			}
 			pos++
 			r := parseFactor()
 			switch op {
-			case '*': v *= r
-			case '/': if r != 0 { v /= r }
-			case '%': if r != 0 { v %= r }
+			case '*':
+				v *= r
+			case '/':
+				if r != 0 {
+					v /= r
+				}
+			case '%':
+				if r != 0 {
+					v %= r
+				}
 			}
 		}
 	}
-	parseExpr = func() int {
+	parseShift := func() int {
 		v := parseTerm()
 		for {
 			skip()
-			if pos >= len(expr) { return v }
+			if pos+1 < len(expr) && expr[pos] == '<' && expr[pos+1] == '<' {
+				pos += 2
+				v <<= uint(parseTerm())
+				continue
+			}
+			if pos+1 < len(expr) && expr[pos] == '>' && expr[pos+1] == '>' {
+				pos += 2
+				v >>= uint(parseTerm())
+				continue
+			}
+			return v
+		}
+	}
+	parseExpr = func() int {
+		v := parseShift()
+		for {
+			skip()
+			if pos >= len(expr) {
+				return v
+			}
 			op := expr[pos]
-			if op != '+' && op != '-' { return v }
+			if op != '+' && op != '-' {
+				return v
+			}
 			pos++
-			r := parseTerm()
-			if op == '+' { v += r } else { v -= r }
+			r := parseShift()
+			if op == '+' {
+				v += r
+			} else {
+				v -= r
+			}
 		}
 	}
 	return parseExpr()
