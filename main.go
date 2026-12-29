@@ -461,6 +461,7 @@ type shell struct {
 	lastCmd     string
 	lastClass   string
 	lastCmdExit int
+	orientShown bool
 }
 
 func (sh *shell) ensureInit() {
@@ -992,6 +993,7 @@ func main() {
 			}
 			// -c: zero pollution. no prompt/banner; conventions and
 			// recording never touch stdout, stderr only refusals.
+			sh.maybeOrientPrompt()
 			os.Exit(sh.finish(sh.runLine(args[1])))
 		case a == "-l" || a == "--login":
 			login = true
@@ -1038,7 +1040,8 @@ func main() {
 						sh.zero = rest[0]
 						sh.positional = rest[1:]
 					}
-					os.Exit(sh.finish(sh.runLine(cmdStr)))
+					sh.maybeOrientPrompt()
+				os.Exit(sh.finish(sh.runLine(cmdStr)))
 				default:
 					consumed = false
 				}
