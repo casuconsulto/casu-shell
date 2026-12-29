@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // tx-lifecycle hooks (spec tx-lifecycle): exec.pre may refuse (transition
@@ -12,11 +13,16 @@ import (
 // default; CASU_SHELL_VERBOSE=1 announces firings on stderr. git-push
 // exec.post notifies casu lifecycle so a feature tx discharges on push.
 func (sh *shell) fireHook(hook, class, cmd string, exit int) {
-	if os.Getenv("CASU_SHELL_VERBOSE") == "1" {
-		fmt.Fprintf(sh.stderr, "casu-shell: hook %s class=%s exit=%d\n", hook, class, exit)
-	}
-	record(map[string]any{"hook": hook, "class": class, "cmd": cmd, "exit": exit,
-		"doctor": sh.doctor, "tx": sh.tx})
+	start := time.Now()
+	defer func() {
+		ms := float64(time.Since(start).Microseconds()) / 1000
+		if os.Getenv("CASU_SHELL_VERBOSE") == "1" {
+			fmt.Fprintf(sh.stderr, "casu-shell: hook %s class=%s exit=%d ms=%.2f\n", hook, class, exit, ms)
+		}
+		record(map[string]any{"hook": hook, "class": class, "cmd": cmd, "exit": exit,
+			"doctor": sh.doctor, "tx": sh.tx, "ms": ms, "budgetMs": 50,
+			"overBudget": hook == "exec.pre" && ms > 50})
+	}()
 	if hook == "exec.post" && class == "git-push" && exit == 0 &&
 		os.Getenv("CASU_SHELL_LIFECYCLE") != "0" &&
 		os.Getenv("CASU_SHELL_STATE_FILE") == "" {
