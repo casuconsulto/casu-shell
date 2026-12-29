@@ -51,8 +51,8 @@ func evaluateVeto(table *transitionTable, class string, args []string, doctor, t
 	cls, known := table.Classes[class]
 	if !known {
 		return &veto{Binding: "global.transition-table",
-			Reason: fmt.Sprintf("unknown command class %q: no transition table entry", class),
-			Remedy: "check casu transitions.json for the class table",
+			Reason: fmt.Sprintf("unknown command class %q: no transition binding", class),
+			Remedy: "check casu lifecycle bindings for the class table",
 			Doc:    "kb/conventions-process.md"}
 	}
 	if !cls.StateChanging {
@@ -80,9 +80,10 @@ func evaluateVeto(table *transitionTable, class string, args []string, doctor, t
 			Remedy: "verify the target and doctor state (casu doctor), then retry",
 			Doc:    "kb/conventions-process.md"}
 	}
-	// transition table: enumerated valid transitions, rest invalid.
+	// transition bindings: exec.pre lifecycle bindings generated
+	// into transitions.json; table rows are their generated view.
 	if ok, msg := table.validate(class, doctor, tx); !ok {
-		return &veto{Binding: "global.transition-table",
+		return &veto{Binding: "transition." + class,
 			Reason: msg,
 			Remedy: "open a transaction (casu tx open) or fix doctor state, then retry",
 			Doc:    cls.Doc}

@@ -102,10 +102,45 @@ func TestVetoTransitionTableEnvelope(t *testing.T) {
 	if code := sh.runLine("git push origin main"); code != 126 {
 		t.Fatalf("code=%d", code)
 	}
-	for _, want := range []string{`"binding":"global.transition-table"`,
+	for _, want := range []string{`"binding":"transition.git-push"`,
 		"invalid transition", `"doc":"kb/git.md"`} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("envelope missing %q: %q", want, out.String())
 		}
+	}
+}
+
+func TestTransitionBindingsEquivalenceAllCombos(t *testing.T) {
+	var table transitionTable
+	if err := json.Unmarshal([]byte(fallbackTableJSON), &table); err != nil {
+		t.Fatal(err)
+	}
+	if len(table.Bindings) != 7 {
+		t.Fatalf("bindings=%d want 7", len(table.Bindings))
+	}
+	oldValid := func(cls, doctor, tx string) bool {
+		switch cls {
+		case "read":
+			return true
+		case "write":
+			return doctor != "red"
+		default:
+			return doctor == "ok" && tx == "open"
+		}
+	}
+	n := 0
+	for cls := range table.Classes {
+		for _, doctor := range []string{"ok", "unknown", "red"} {
+			for _, tx := range []string{"open", "closed"} {
+				ok, _ := table.validate(cls, doctor, tx)
+				if ok != oldValid(cls, doctor, tx) {
+					t.Errorf("%s/%s/%s valid=%v want %v", cls, doctor, tx, ok, oldValid(cls, doctor, tx))
+				}
+				n++
+			}
+		}
+	}
+	if n != 42 {
+		t.Fatalf("combos=%d want 42", n)
 	}
 }

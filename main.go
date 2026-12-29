@@ -278,6 +278,18 @@ type transitionTable struct {
 		Tx     string `json:"tx"`
 		Valid  bool   `json:"valid"`
 	} `json:"transitions"`
+	// Bindings: generated exec.pre lifecycle bindings (casu
+	// tx-lifecycle TRANSITION_BINDINGS). shell veto consumes these;
+	// Transitions rows are the generated view of the same bindings.
+	Bindings []struct {
+		ID             string `json:"id"`
+		Hook           string `json:"hook"`
+		Class          string `json:"class"`
+		Action         string `json:"action"`
+		Doc            string `json:"doc"`
+		RequiresDoctor string `json:"requires_doctor"`
+		RequiresTx     string `json:"requires_tx"`
+	} `json:"bindings"`
 	DefaultValid bool `json:"default_valid"`
 }
 
@@ -298,11 +310,11 @@ func effectiveHome() string {
 	return home
 }
 
-// embedded fallback mirrors casu transitions.json v1. used only when
+// embedded fallback mirrors generated casu transitions.json v2 (bindings). used only when
 // no table file is found: a login shell must start even if the casu
 // checkout is gone; refusal semantics stay (doctor unknown => write
 // valid, git-push/ssh/deploy/dns/rm refused without ok+open).
-const fallbackTableJSON = `{"classes":{"deploy":{"doc":"kb/conventions-deploy.md","state_changing":true},"dns":{"doc":"kb/dns.md","state_changing":true},"git-push":{"doc":"kb/conventions-git-ssh.md","state_changing":true},"read":{"doc":"kb/conventions-process.md","state_changing":false},"rm":{"doc":"kb/conventions-process.md","state_changing":true},"ssh":{"doc":"kb/conventions-git-ssh.md","state_changing":true},"write":{"doc":"kb/conventions-process.md","state_changing":true}},"default_valid":false,"transitions":[{"class":"read","doctor":"*","tx":"*","valid":true},{"class":"write","doctor":"ok","tx":"*","valid":true},{"class":"write","doctor":"unknown","tx":"*","valid":true},{"class":"write","doctor":"red","tx":"*","valid":false},{"class":"git-push","doctor":"ok","tx":"open","valid":true},{"class":"ssh","doctor":"ok","tx":"open","valid":true},{"class":"deploy","doctor":"ok","tx":"open","valid":true},{"class":"dns","doctor":"ok","tx":"open","valid":true},{"class":"rm","doctor":"ok","tx":"open","valid":true}]}`
+const fallbackTableJSON = `{"version":2,"generated":true,"comment":"generated from exec.pre lifecycle bindings (tx-lifecycle.js TRANSITION_BINDINGS + global orient/doctor/destructive); do not hand-edit. unknown class fails loud.","classes":{"read":{"state_changing":false,"doc":"kb/conventions-process.md"},"write":{"state_changing":true,"doc":"kb/conventions-process.md"},"git-push":{"state_changing":true,"doc":"kb/conventions-git-ssh.md","requiresTx":true},"ssh":{"state_changing":true,"doc":"kb/conventions-git-ssh.md","requiresTx":true},"deploy":{"state_changing":true,"doc":"kb/conventions-deploy.md","requiresTx":true},"dns":{"state_changing":true,"doc":"kb/dns.md","requiresTx":true},"rm":{"state_changing":true,"doc":"kb/conventions-process.md","requiresTx":true,"destructive":true}},"default_valid":false,"bindings":[{"id":"transition.read","hook":"exec.pre","class":"read","conditions":[{"id":"command.class","params":{"name":"read"}}],"action":"allow","doc":"kb/conventions-process.md","requires_doctor":"*","requires_tx":"*"},{"id":"transition.write","hook":"exec.pre","class":"write","conditions":[{"all":[{"id":"command.class","params":{"name":"write"}},"doctor.red"]}],"action":"refuse","doc":"kb/conventions-process.md","requires_doctor":"not-red","requires_tx":"*"},{"id":"transition.git-push","hook":"exec.pre","class":"git-push","conditions":[{"all":[{"id":"command.class","params":{"name":"git-push"}},{"not":{"all":["doctor.ok","tx.open"]}}]}],"action":"refuse","doc":"kb/conventions-git-ssh.md","requires_doctor":"ok","requires_tx":"open"},{"id":"transition.ssh","hook":"exec.pre","class":"ssh","conditions":[{"all":[{"id":"command.class","params":{"name":"ssh"}},{"not":{"all":["doctor.ok","tx.open"]}}]}],"action":"refuse","doc":"kb/conventions-git-ssh.md","requires_doctor":"ok","requires_tx":"open"},{"id":"transition.deploy","hook":"exec.pre","class":"deploy","conditions":[{"all":[{"id":"command.class","params":{"name":"deploy"}},{"not":{"all":["doctor.ok","tx.open"]}}]}],"action":"refuse","doc":"kb/conventions-deploy.md","requires_doctor":"ok","requires_tx":"open"},{"id":"transition.dns","hook":"exec.pre","class":"dns","conditions":[{"all":[{"id":"command.class","params":{"name":"dns"}},{"not":{"all":["doctor.ok","tx.open"]}}]}],"action":"refuse","doc":"kb/dns.md","requires_doctor":"ok","requires_tx":"open"},{"id":"transition.rm","hook":"exec.pre","class":"rm","conditions":[{"all":[{"id":"command.class","params":{"name":"rm"}},{"not":{"all":["doctor.ok","tx.open"]}}]}],"action":"refuse","doc":"kb/conventions-process.md","requires_doctor":"ok","requires_tx":"open"}],"transitions":[{"class":"read","doctor":"ok","tx":"open","valid":true,"binding":"transition.read"},{"class":"read","doctor":"ok","tx":"closed","valid":true,"binding":"transition.read"},{"class":"read","doctor":"unknown","tx":"open","valid":true,"binding":"transition.read"},{"class":"read","doctor":"unknown","tx":"closed","valid":true,"binding":"transition.read"},{"class":"read","doctor":"red","tx":"open","valid":true,"binding":"transition.read"},{"class":"read","doctor":"red","tx":"closed","valid":true,"binding":"transition.read"},{"class":"write","doctor":"ok","tx":"open","valid":true,"binding":"transition.write"},{"class":"write","doctor":"ok","tx":"closed","valid":true,"binding":"transition.write"},{"class":"write","doctor":"unknown","tx":"open","valid":true,"binding":"transition.write"},{"class":"write","doctor":"unknown","tx":"closed","valid":true,"binding":"transition.write"},{"class":"write","doctor":"red","tx":"open","valid":false,"binding":"global.doctor-ok"},{"class":"write","doctor":"red","tx":"closed","valid":false,"binding":"global.doctor-ok"},{"class":"git-push","doctor":"ok","tx":"open","valid":true,"binding":"transition.git-push"},{"class":"git-push","doctor":"ok","tx":"closed","valid":false,"binding":"transition.git-push"},{"class":"git-push","doctor":"unknown","tx":"open","valid":false,"binding":"transition.git-push"},{"class":"git-push","doctor":"unknown","tx":"closed","valid":false,"binding":"transition.git-push"},{"class":"git-push","doctor":"red","tx":"open","valid":false,"binding":"global.doctor-ok"},{"class":"git-push","doctor":"red","tx":"closed","valid":false,"binding":"global.doctor-ok"},{"class":"ssh","doctor":"ok","tx":"open","valid":true,"binding":"transition.ssh"},{"class":"ssh","doctor":"ok","tx":"closed","valid":false,"binding":"transition.ssh"},{"class":"ssh","doctor":"unknown","tx":"open","valid":false,"binding":"transition.ssh"},{"class":"ssh","doctor":"unknown","tx":"closed","valid":false,"binding":"transition.ssh"},{"class":"ssh","doctor":"red","tx":"open","valid":false,"binding":"global.doctor-ok"},{"class":"ssh","doctor":"red","tx":"closed","valid":false,"binding":"global.doctor-ok"},{"class":"deploy","doctor":"ok","tx":"open","valid":true,"binding":"transition.deploy"},{"class":"deploy","doctor":"ok","tx":"closed","valid":false,"binding":"transition.deploy"},{"class":"deploy","doctor":"unknown","tx":"open","valid":false,"binding":"transition.deploy"},{"class":"deploy","doctor":"unknown","tx":"closed","valid":false,"binding":"transition.deploy"},{"class":"deploy","doctor":"red","tx":"open","valid":false,"binding":"global.doctor-ok"},{"class":"deploy","doctor":"red","tx":"closed","valid":false,"binding":"global.doctor-ok"},{"class":"dns","doctor":"ok","tx":"open","valid":true,"binding":"transition.dns"},{"class":"dns","doctor":"ok","tx":"closed","valid":false,"binding":"transition.dns"},{"class":"dns","doctor":"unknown","tx":"open","valid":false,"binding":"transition.dns"},{"class":"dns","doctor":"unknown","tx":"closed","valid":false,"binding":"transition.dns"},{"class":"dns","doctor":"red","tx":"open","valid":false,"binding":"global.doctor-ok"},{"class":"dns","doctor":"red","tx":"closed","valid":false,"binding":"global.doctor-ok"},{"class":"rm","doctor":"ok","tx":"open","valid":true,"binding":"transition.rm"},{"class":"rm","doctor":"ok","tx":"closed","valid":false,"binding":"transition.rm"},{"class":"rm","doctor":"unknown","tx":"open","valid":false,"binding":"global.destructive-verify"},{"class":"rm","doctor":"unknown","tx":"closed","valid":false,"binding":"global.destructive-verify"},{"class":"rm","doctor":"red","tx":"open","valid":false,"binding":"global.doctor-ok"},{"class":"rm","doctor":"red","tx":"closed","valid":false,"binding":"global.doctor-ok"}]}`
 
 func loadTable() (*transitionTable, error) {
 	if path := os.Getenv("CASU_SHELL_TRANSITIONS"); path != "" {
@@ -337,6 +349,21 @@ func (t *transitionTable) validate(class, doctor, tx string) (bool, string) {
 	cls, ok := t.Classes[class]
 	if !ok {
 		return false, fmt.Sprintf("unknown command class %q: no transition table entry (casu transitions.json)", class)
+	}
+	for _, b := range t.Bindings {
+		if b.Class != class || b.Hook != "exec.pre" {
+			continue
+		}
+		if b.Action == "allow" {
+			return true, ""
+		}
+		doctorOk := b.RequiresDoctor == "*" || b.RequiresDoctor == doctor ||
+			(b.RequiresDoctor == "not-red" && doctor != "red")
+		txOk := b.RequiresTx == "*" || b.RequiresTx == tx
+		if doctorOk && txOk {
+			return true, ""
+		}
+		return false, fmt.Sprintf("invalid transition: class=%s doctor=%s tx=%s — see casu %s", class, doctor, tx, cls.Doc)
 	}
 	for _, tr := range t.Transitions {
 		if tr.Class == class && (tr.Doctor == "*" || tr.Doctor == doctor) && (tr.Tx == "*" || tr.Tx == tx) {
