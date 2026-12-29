@@ -102,3 +102,44 @@ func TestRedirectAndRecording(t *testing.T) {
 		t.Fatalf("log=%s", log)
 	}
 }
+
+func TestGitStatusPlainNotGarbled(t *testing.T) {
+	human := "On branch main\nChanges not staged for commit:\n\tmodified:   main.go\n"
+	v := enrich(&command{args: []string{"git", "status"}}, human)
+	if v.kind != "text" || v.render() != human {
+		t.Fatalf("plain git status must stay verbatim text: kind=%s render=%q", v.kind, v.render())
+	}
+	porc := " M main.go\n?? new.txt\n"
+	v = enrich(&command{args: []string{"git", "-C", "repo", "status", "--porcelain"}}, porc)
+	if v.kind != "git-status" || len(v.objects) != 2 || v.objects[0]["path"] != "main.go" {
+		t.Fatalf("porcelain enrich: %+v", v)
+	}
+	if v.render() != porc {
+		t.Fatalf("porcelain render must be original text, got %q", v.render())
+	}
+}
+
+func TestSetXTrace(t *testing.T) {
+	sh, out, errb := testShell(t, "unknown", "none")
+	sh.runLine("set -x; echo hi; set +x; echo bye")
+	if !strings.Contains(errb.String(), "+ echo hi") {
+		t.Fatalf("xtrace missing: stderr=%q", errb.String())
+	}
+	if strings.Contains(errb.String(), "+ echo bye") {
+		t.Fatalf("xtrace still on after set +x: %q", errb.String())
+	}
+	if out.String() != "hi\nbye\n" {
+		t.Fatalf("stdout polluted: %q", out.String())
+	}
+	errb.Reset()
+	sh.runLine("set -o xtrace; echo yo; set +o xtrace")
+	if !strings.Contains(errb.String(), "+ echo yo") {
+		t.Fatalf("set -o xtrace: %q", errb.String())
+	}
+}
+
+func TestRmConventionsType(t *testing.T) {
+	if classConventions["rm"] != "destructive" {
+		t.Fatalf("rm conventions type = %q, want destructive (not direction)", classConventions["rm"])
+	}
+}

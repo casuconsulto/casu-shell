@@ -61,7 +61,7 @@ func fetchState() casuState {
 
 var classConventions = map[string]string{
 	"git-push": "git", "ssh": "ssh", "deploy": "deploy", "dns": "deploy",
-	"rm": "direction", "write": "code",
+	"rm": "destructive", "write": "code",
 }
 
 // refreshState re-reads casu state before each line when a state file

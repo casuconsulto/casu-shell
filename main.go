@@ -246,6 +246,19 @@ func gitSubcommand(a []string) string {
 	return ""
 }
 
+// gitStatusPorcelain: only machine-readable status enriches.
+// plain `git status` human output stays text verbatim (enriching it
+// garbled lines into status/path fields).
+func gitStatusPorcelain(a []string) bool {
+	for _, arg := range a {
+		if arg == "--porcelain" || strings.HasPrefix(arg, "--porcelain=") ||
+			arg == "-s" || arg == "--short" {
+			return true
+		}
+	}
+	return false
+}
+
 func isWriteCmd(s string) bool {
 	switch filepath.Base(s) {
 	case "cp", "mv", "mkdir", "touch", "chmod", "chown", "tee", "dd", "ln":
@@ -348,7 +361,9 @@ type value struct {
 }
 
 func (v value) render() string {
-	if v.objects == nil {
+	if v.objects == nil || v.kind == "git-status" {
+		// git-status objects enrich for pipelines; rendering keeps
+		// the original porcelain text, never re-joined fields.
 		return v.text
 	}
 	var b strings.Builder
@@ -377,7 +392,7 @@ func enrich(cmd *command, out string) value {
 				objs = append(objs, map[string]any{"name": line})
 			}
 			return value{objs, out, "ls-entry"}
-		case cmd.args[0] == "git" && len(cmd.args) > 1 && cmd.args[1] == "status":
+		case filepath.Base(cmd.args[0]) == "git" && gitSubcommand(cmd.args) == "status" && gitStatusPorcelain(cmd.args):
 			var objs []map[string]any
 			for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
 				if len(line) > 3 {
@@ -462,6 +477,7 @@ type shell struct {
 	lastClass   string
 	lastCmdExit int
 	orientShown bool
+	xtrace      bool
 }
 
 func (sh *shell) ensureInit() {
@@ -554,7 +570,17 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 			return value{nil, "", "text"}, 126
 		}
 	}
+	if sh.xtrace && len(cmd.args) > 0 {
+		ps4 := os.Getenv("PS4")
+		if ps4 == "" {
+			ps4 = "+ "
+		}
+		fmt.Fprintln(sh.stderr, ps4+strings.Join(cmd.args, " "))
+	}
 	out, code := sh.execCmd(cmd, in)
+	if code == 0 && isOrientRun(cmd.args) {
+		markOrientRun()
+	}
 	sum := sha256.Sum256([]byte(out.render()))
 	cwd, _ := os.Getwd()
 	doc := ""
@@ -707,6 +733,23 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		}
 		return value{nil, "", "text"}, 0
 	case "set":
+		for i := 1; i < len(cmd.args); i++ {
+			a := cmd.args[i]
+			switch {
+			case a == "--":
+				sh.positional = cmd.args[i+1:]
+				i = len(cmd.args)
+			case a == "-o" || a == "+o":
+				if i+1 < len(cmd.args) && cmd.args[i+1] == "xtrace" {
+					sh.xtrace = a == "-o"
+				}
+				i++
+			case strings.HasPrefix(a, "-") && strings.Contains(a, "x"):
+				sh.xtrace = true
+			case strings.HasPrefix(a, "+") && strings.Contains(a, "x"):
+				sh.xtrace = false
+			}
+		}
 		return value{nil, "", "text"}, 0
 	case "eval":
 		return value{nil, "", "text"}, sh.runLine(strings.Join(cmd.args[1:], " "))
@@ -993,7 +1036,7 @@ func main() {
 			}
 			// -c: zero pollution. no prompt/banner; conventions and
 			// recording never touch stdout, stderr only refusals.
-			sh.maybeOrientPrompt()
+			sh.maybeOrientPrompt(args[1])
 			os.Exit(sh.finish(sh.runLine(args[1])))
 		case a == "-l" || a == "--login":
 			login = true
@@ -1002,6 +1045,9 @@ func main() {
 			interactive = true
 			args = args[1:]
 		case a == "-s" || a == "-e" || a == "-u" || a == "-x" || a == "--noprofile" || a == "--norc":
+			if a == "-x" {
+				sh.xtrace = true
+			}
 			args = args[1:]
 		case a == "-o":
 			args = args[1:]
@@ -1020,7 +1066,9 @@ func main() {
 					login = true
 				case 'i':
 					interactive = true
-				case 'e', 'u', 'x', 's':
+				case 'x':
+					sh.xtrace = true
+				case 'e', 'u', 's':
 				case 'c':
 					// rest of arg or next arg is the command
 					var cmdStr string
@@ -1040,8 +1088,8 @@ func main() {
 						sh.zero = rest[0]
 						sh.positional = rest[1:]
 					}
-					sh.maybeOrientPrompt()
-				os.Exit(sh.finish(sh.runLine(cmdStr)))
+					sh.maybeOrientPrompt(cmdStr)
+					os.Exit(sh.finish(sh.runLine(cmdStr)))
 				default:
 					consumed = false
 				}
