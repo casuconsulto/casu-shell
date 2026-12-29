@@ -44,14 +44,14 @@ if [ -x "$bin" ]; then
 1" ] && ok=0 || ok=1
   check smoke-pipeline $ok "stdout=[$out]"
 
-  # refusal: red doctor state file, stdout must stay empty, exit 126
+  # refusal: red doctor state file, deny envelope on stdout, exit 126
   state=$(mktemp /tmp/casu-shell-red.XXXXXX.json)
   printf '{"doctor":"red","tx":"none"}' > "$state"
   out=$(CASU_SHELL_STATE_FILE=$state "$bin" -c 'git push origin main' 2>/tmp/casu-shell-doctor-err.$$)
   code=$?
   err=$(cat /tmp/casu-shell-doctor-err.$$); rm -f /tmp/casu-shell-doctor-err.$$ "$state"
-  [ "$code" = "126" ] && [ -z "$out" ]
-  check refusal-clean $? "stdout=[$out] exit=$code stderr=[$err]"
+  [ "$code" = "126" ] && case "$out" in *'"decision":"deny"'*) true;; *) false;; esac
+  check refusal-envelope $? "stdout=[$out] exit=$code stderr=[$err]"
 fi
 
 if [ "$fail" = "0" ]; then
