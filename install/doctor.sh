@@ -1,8 +1,10 @@
 #!/bin/sh
 # casu-shell doctor: verify cash binary + casu-shell symlink (same
 # binary, both names), /etc/shells, passwd login shell = cash,
-# -c stdout cleanliness, and refusal surface. exit 1 on any FAIL.
-# overrides: CASU_SHELL_BIN (the cash path), CASU_SHELL_USER.
+# home rc redirect (phase 5), -c stdout cleanliness, and refusal
+# surface. exit 1 on any FAIL.
+# overrides: CASU_SHELL_BIN (the cash path), CASU_SHELL_USER,
+# CASU_SHELL_HOME (home the rc files live in).
 set -u
 
 if [ -n "${CASU_SHELL_BIN:-}" ]; then
@@ -35,10 +37,37 @@ check shells-entry-casu-shell $? "$alias_bin in /etc/shells"
 [ -x /bin/bash ] && grep -qx /bin/bash /etc/shells 2>/dev/null
 check rollback-shell $? "/bin/bash present and in /etc/shells"
 
-if [ -d /home/hatch ]; then rc_home=/home/hatch; else rc_home=$HOME; fi
+if [ -n "${CASU_SHELL_HOME:-}" ]; then
+  rc_home=$CASU_SHELL_HOME
+elif [ -d /home/hatch ]; then
+  rc_home=/home/hatch
+else
+  rc_home=$HOME
+fi
 rc_file=${CASU_SHELL_RC:-$rc_home/.casu-shellrc}
 [ -f "$rc_file" ] && grep -qx 'alias bash=cash' "$rc_file" 2>/dev/null
 check alias-bash-cash $? "$rc_file contains alias bash=cash"
+[ -f "$rc_file" ] && grep -q '^# >>> casu-shell migrated env' "$rc_file" 2>/dev/null
+check migrated-env $? "$rc_file contains migrated env block (phase 5)"
+
+# phase 5: rc redirect present in every shell rc/profile, with
+# the exec flag its kind preserves (-i interactive, -l profile)
+for pair in .bashrc:-i .bash_profile:-l .profile:-l .zshrc:-i .zprofile:-l; do
+  name=${pair%%:*}
+  flag=${pair##*:}
+  file=$rc_home/$name
+  ok=1
+  if [ -f "$file" ] \
+    && grep -q '^# >>> casu-shell rc redirect' "$file" \
+    && grep -q '^# <<< casu-shell rc redirect' "$file" \
+    && grep -qF "exec \"\$HOME/.local/bin/cash\" $flag" "$file"; then
+    ok=0
+  fi
+  check "rc-redirect-$name" $ok "$file guard + exec cash $flag"
+done
+backup_dir=$rc_home/.config/casu-shell/rc-backup
+[ -d "$backup_dir" ] && [ -n "$(ls -A "$backup_dir" 2>/dev/null)" ]
+check rc-backup $? "$backup_dir holds pre-redirect rc copies/absent list"
 
 login_shell=$(awk -F: -v u="$target_user" '$1==u{print $7}' /etc/passwd)
 [ "$login_shell" = "$bin" ]; check passwd-login-shell $? "$target_user shell=$login_shell"

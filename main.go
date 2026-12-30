@@ -1682,6 +1682,32 @@ func doctorCheck() int {
 		strings.Contains(string(rcBytes), "\nalias bash=cash\n") ||
 		strings.HasPrefix(string(rcBytes), "alias bash=cash\n"),
 		rcPath+" contains alias bash=cash")
+	check("migrated-env", rcErr == nil &&
+		strings.Contains(string(rcBytes), "# >>> casu-shell migrated env"),
+		rcPath+" contains migrated env block (phase 5)")
+	// rc redirect (phase 5): every shell rc/profile in home is
+	// guard + exec cash, marker-delimited, flag per kind
+	rcHome := effectiveHome()
+	if v := os.Getenv("CASU_SHELL_HOME"); v != "" {
+		rcHome = v
+	}
+	for _, rc := range []struct{ name, flag string }{
+		{".bashrc", "-i"}, {".bash_profile", "-l"}, {".profile", "-l"},
+		{".zshrc", "-i"}, {".zprofile", "-l"},
+	} {
+		path := filepath.Join(rcHome, rc.name)
+		b, err := os.ReadFile(path)
+		s := string(b)
+		check("rc-redirect-"+rc.name, err == nil &&
+			strings.Contains(s, "# >>> casu-shell rc redirect") &&
+			strings.Contains(s, "# <<< casu-shell rc redirect") &&
+			strings.Contains(s, `exec "$HOME/.local/bin/cash" `+rc.flag),
+			path+" guard + exec cash "+rc.flag)
+	}
+	backupDir := filepath.Join(rcHome, ".config/casu-shell/rc-backup")
+	entries, backupErr := os.ReadDir(backupDir)
+	check("rc-backup", backupErr == nil && len(entries) > 0,
+		backupDir+" holds pre-redirect rc copies/absent list")
 	// smoke: -c stdout must be exactly the command output
 	out, err := exec.Command(cashPath, "-c", "echo casu-shell-ok").Output()
 	check("smoke-c", err == nil && string(out) == "casu-shell-ok\n", fmt.Sprintf("stdout=%q", string(out)))

@@ -135,3 +135,10 @@ routes bash into cash). `$BASH_VERSION` reports cash honestly.
 tty sets the flag without bash's job-control warnings.
 histexpand accepted, no `!` expansion (non-interactive bash
 agrees; interactive differs). no `sh` symlink is installed.
+
+home rc redirect (cash phase 5, installed dec 29 2026): .bashrc,
+.bash_profile, .profile, .zshrc, .zprofile carry a marker-delimited
+guard that execs cash on interactive/login entry; -c commands and
+scripts never hijacked, broken-cash fallthrough to host shell,
+pre-redirect copies in ~/.config/casu-shell/rc-backup/, rollback
+via install/rollback.sh --rc-only (byte-identical restore proven).
