@@ -45,3 +45,74 @@ context; `friction list [--limit n]|count|review` reads it back
 (structured objects, pipeline-ready). log path override
 `CASU_SHELL_DOGFOOD`. casu side: `casu friction list|count|review`,
 counts + weekly review-due in doctor/dashboard.
+
+## cash phases 1-2 (bash argument parity, docs/cash.md)
+
+binary name `cash` is phase 3; the argument surface is here now.
+one shared options struct drives invocation flags, `set`, `$-`,
+`SHELLOPTS`/`BASHOPTS` (imported from the environment, exported
+to children, readonly). three dispositions only: implement,
+no-op documented, refuse loud exit 2 naming the flag. silent
+ignore is the bug this kills.
+
+implemented: errexit with bash exceptions (condition contexts,
+`&&`/`||` non-final, `!` negation, pipeline non-final unless
+pipefail; function/subshell/group bodies, assignment
+substitution), nounset (`${var:-}` family exempt; exit 127 from
+`-c`, 1 from script/stdin), pipefail + `PIPESTATUS`, allexport,
+keyword, noglob, hashall (table kept, lookup uncached), monitor/
+notify job notices, noexec (syntax still checked), privileged
+(no `$ENV`, no exported-function import; import works without
+`-p`, `export -f` emits `BASH_FUNC_name%%`), onecmd (script/stdin
+only, like bash), verbose, xtrace (`PS4`), braceexpand
+(`{a,b}`, `{1..10..2}`, `{a..z}`, zero-pad, nested), noclobber
+(`>|` overrides), errtrace/functrace (ERR/DEBUG/RETURN traps),
+physical (`cd`/`pwd` `-L`/`-P`, `$PWD`/`$OLDPWD`), ignoreeof,
+interactive-comments, emacs/vi/history/nolog state, posix mode
+(no structured enrichment, special-builtin assignment
+persistence, `$ENV` for interactive, `POSIXLY_CORRECT`, argv0
+`sh`). combined and `+` clusters, `-o`/`+o` names, `-O`/`+O`
+shopt names, unknown flag/option/shopt exit 2 at invocation.
+long options: `--login --norc --noprofile --rcfile/--init-file
+--posix --verbose --help --version --dump-strings/
+--dump-po-strings` (and `-D`) real; `--noediting --debug`
+documented no-ops. invocation forms: `-c command [name args]`,
+script [args] (flags after script are positional), `-s [args]`,
+`-` stdin with positional args, `--` script. missing script
+127, directory 126, syntax error 2. login/interactive source
+`~/.casu-shellrc` (`--rcfile` replaces the interactive rc,
+missing file warns and continues; `--norc`/`--noprofile` skip
+their half). gate at invocation: startup files and orient run
+before the program, nothing prompts mid-script. `-c` zero
+stdout pollution holds under every flag combination (orient
+injection remains the sole documented exception).
+
+brace expansion and glob ported: `* ? [...]` with dotfile rule,
+shopt `nullglob failglob dotglob globstar nocaseglob extglob`
+(parse-time, like bash) plus `expand_aliases inherit_errexit
+lastpipe execfail sourcepath xpg_echo nocasematch autocd
+(interactive) cdable_vars cdspell globskipdots promptvars`
+real; completion/history/cosmetic shopts are documented
+no-ops, unknown shopt refuses like bash. `shopt` lists/sets/
+queries (`-s -u -q -p -o`). real `alias`/`unalias` at parse
+time. word splitting, `"$@"`, parameter forms
+(`${x%.txt} ${x:1:3} ${x/a/b} ${x^^}` etc.), arithmetic
+commands and `for (( ))`, `printf`, `getopts`, `hash`, `umask`,
+`dirs`/`pushd`/`popd`, `readonly` (assignment exits
+non-interactive shells), `unset`, `command -v/-V`, `type -t/-p/-a`.
+
+refused loud exit 2 naming the flag: `--restricted`/`-r`
+(oz dec 29: loud refuse for now), `--debugger`,
+`--pretty-print`. `declare -a/-A` arrays refuse rather than
+fake (no array type yet; `${PIPESTATUS[@]}`/`$@` indexing
+work). `suspend` fails loud (no process groups).
+
+deviations, named: `cash - a b` treats `a b` as positional
+args per spec; bash 5.2 treats `-` like `--` and tries `a` as
+a script. `-V` kept as a casu extension (bash rejects it).
+`BASH_ENV` is not sourced (cash is not bash; the casu hook
+routes bash into cash). `$BASH_VERSION` reports cash honestly.
+`--version`/`--help` name cash, not bash. monitor without a
+tty sets the flag without bash's job-control warnings.
+histexpand accepted, no `!` expansion (non-interactive bash
+agrees; interactive differs). no `sh` symlink is installed.

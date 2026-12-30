@@ -13,7 +13,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -228,53 +228,113 @@ func (sh *shell) heredocText(spec *heredocSpec) string {
 
 // redirNode: compound command with trailing redirects/heredoc.
 type redirNode struct {
-	body    node
-	redir   map[string]string
-	merge   bool
-	heredoc *heredocSpec
+	body        node
+	redir       map[string]string
+	merge       bool
+	clobber     bool
+	stdoutToErr bool
+	heredoc     *heredocSpec
+	herestring  string
+	hasHerestr  bool
 }
 
 func (n *redirNode) exec(sh *shell, in value) (value, int) {
+	// expand redirect targets once, pre-check noclobber etc
+	// before the body runs, as bash
+	cmd := &command{env: map[string]string{}, redirect: map[string]string{},
+		mergeErr: n.merge, clobber: n.clobber, stdoutToErr: n.stdoutToErr}
+	for k, v := range n.redir {
+		expanded := sh.expandWord(v)
+		if len(expanded) > 1 {
+			fmt.Fprintf(sh.stderr, "cash: %s: ambiguous redirect\n", v)
+			return value{nil, "", "text"}, 1
+		}
+		if len(expanded) == 1 {
+			cmd.redirect[k] = expanded[0]
+		}
+	}
+	if sh.expandErr != "" {
+		return value{nil, "", "text"}, sh.expansionFailure()
+	}
+	if n.heredoc != nil || n.hasHerestr {
+		cmd.hasHeredoc = true
+	}
+	if code, ok := sh.prepareRedirects(cmd); !ok {
+		return value{nil, "", "text"}, code
+	}
 	if n.heredoc != nil {
 		text := sh.heredocText(n.heredoc)
 		savedPending, savedSrc := sh.pendingStdin, sh.lastReadSrc
 		sh.pendingStdin, sh.lastReadSrc = text, text
-		out, code := n.body.exec(sh, value{nil, text, "text"})
+		out, code := sh.execRedirBody(n, cmd, value{nil, text, "text"})
 		sh.pendingStdin, sh.lastReadSrc = savedPending, savedSrc
-		return sh.applyRedirOut(n.redir, out, code)
+		return out, code
 	}
-	if target, ok := n.redir["<"]; ok {
-		expanded := sh.expandWord(target)
-		if len(expanded) > 0 {
-			if b, err := os.ReadFile(expanded[0]); err == nil {
-				in = value{nil, string(b), "text"}
+	if n.hasHerestr {
+		text := sh.expandWordNoSplit(n.herestring) + "\n"
+		savedPending, savedSrc := sh.pendingStdin, sh.lastReadSrc
+		sh.pendingStdin, sh.lastReadSrc = text, text
+		out, code := sh.execRedirBody(n, cmd, value{nil, text, "text"})
+		sh.pendingStdin, sh.lastReadSrc = savedPending, savedSrc
+		return out, code
+	}
+	if target, ok := cmd.redirect["<"]; ok {
+		if b, err := os.ReadFile(target); err == nil {
+			in = value{nil, string(b), "text"}
+			savedPending, savedSrc := sh.pendingStdin, sh.lastReadSrc
+			sh.pendingStdin, sh.lastReadSrc = string(b), string(b)
+			out, code := sh.execRedirBody(n, cmd, in)
+			sh.pendingStdin, sh.lastReadSrc = savedPending, savedSrc
+			return out, code
+		}
+	}
+	return sh.execRedirBody(n, cmd, in)
+}
+
+// execRedirBody captures stdout when > or >> or >&2 applies,
+// then writes the captured output to its destination.
+func (sh *shell) execRedirBody(n *redirNode, cmd *command, in value) (value, int) {
+	_, hasOut := cmd.redirect[">"]
+	_, hasAppend := cmd.redirect[">>"]
+	if !hasOut && !hasAppend && !cmd.stdoutToErr {
+		// 2> still applies to compound bodies
+		if target, ok := cmd.redirect["2>"]; ok {
+			if f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644); err == nil {
+				saved := sh.stderr
+				sh.stderr = f
+				out, code := n.body.exec(sh, in)
+				sh.stderr = saved
+				f.Close()
+				return out, code
 			}
 		}
+		return n.body.exec(sh, in)
 	}
-	// capture stdout so > can redirect compound output
-	if _, hasOut := n.redir[">"]; hasOut {
-		var buf bytes.Buffer
-		saved := sh.stdout
-		sh.stdout = &buf
-		out, code := n.body.exec(sh, in)
-		sh.stdout = saved
-		if out.objects == nil && buf.Len() > 0 {
-			out = value{nil, buf.String(), "text"}
+	var buf bytes.Buffer
+	saved := sh.stdout
+	sh.stdout = &buf
+	out, code := n.body.exec(sh, in)
+	sh.stdout = saved
+	text := buf.String()
+	if out.objects != nil {
+		text = out.render()
+		if buf.Len() > 0 && !strings.Contains(text, buf.String()) {
+			text = buf.String()
 		}
-		return sh.applyRedirOut(n.redir, out, code)
 	}
-	if _, hasAppend := n.redir[">>"]; hasAppend {
-		var buf bytes.Buffer
-		saved := sh.stdout
-		sh.stdout = &buf
-		out, code := n.body.exec(sh, in)
-		sh.stdout = saved
-		if out.objects == nil && buf.Len() > 0 {
-			out = value{nil, buf.String(), "text"}
+	if target, ok := cmd.redirect[">"]; ok {
+		os.WriteFile(target, []byte(text), 0o644)
+		return value{nil, "", "text"}, code
+	}
+	if target, ok := cmd.redirect[">>"]; ok {
+		if f, err := os.OpenFile(target, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			f.WriteString(text)
+			f.Close()
 		}
-		return sh.applyRedirOut(n.redir, out, code)
+		return value{nil, "", "text"}, code
 	}
-	return n.body.exec(sh, in)
+	fmt.Fprint(sh.stderr, text)
+	return value{nil, "", "text"}, code
 }
 
 func (sh *shell) applyRedirOut(redir map[string]string, out value, code int) (value, int) {
@@ -310,15 +370,18 @@ type caseNode struct {
 }
 
 func (n *caseNode) exec(sh *shell, in value) (value, int) {
-	subject := strings.Join(sh.expandWord(n.word), " ")
+	subject := sh.expandWordNoSplit(n.word)
+	if sh.expandErr != "" {
+		return value{nil, "", "text"}, sh.expansionFailure()
+	}
 	for _, arm := range n.arms {
 		for _, pat := range arm.patterns {
-			expanded := strings.Join(sh.expandWord(pat), " ")
-			if ok, _ := path.Match(expanded, subject); ok || expanded == subject {
+			expanded := sh.expandWordPattern(pat)
+			if sh.matchPattern(expanded, subject) {
 				if arm.body == nil {
 					return value{nil, "", "text"}, 0
 				}
-				return arm.body.exec(sh, in)
+				return sh.execAndAfter(arm.body, in)
 			}
 		}
 	}
@@ -330,6 +393,12 @@ func (n *caseNode) exec(sh *shell, in value) (value, int) {
 func normalizeSignal(name string) (string, bool) {
 	n := strings.ToUpper(strings.TrimPrefix(strings.ToUpper(name), "SIG"))
 	switch n {
+	case "ERR":
+		return "ERR", true
+	case "DEBUG":
+		return "DEBUG", true
+	case "RETURN":
+		return "RETURN", true
 	case "EXIT", "0":
 		return "EXIT", true
 	case "INT", "2":
@@ -344,6 +413,18 @@ func normalizeSignal(name string) (string, bool) {
 		return "USR1", true
 	case "USR2", "12":
 		return "USR2", true
+	case "PIPE", "13":
+		return "PIPE", true
+	case "ALRM", "14":
+		return "ALRM", true
+	case "CHLD", "17":
+		return "CHLD", true
+	case "CONT", "18":
+		return "CONT", true
+	case "TSTP", "20":
+		return "TSTP", true
+	case "WINCH", "28":
+		return "WINCH", true
 	}
 	return "", false
 }
@@ -362,6 +443,18 @@ func signalFor(name string) os.Signal {
 		return syscall.SIGUSR1
 	case "USR2":
 		return syscall.SIGUSR2
+	case "PIPE":
+		return syscall.SIGPIPE
+	case "ALRM":
+		return syscall.SIGALRM
+	case "CHLD":
+		return syscall.SIGCHLD
+	case "CONT":
+		return syscall.SIGCONT
+	case "TSTP":
+		return syscall.SIGTSTP
+	case "WINCH":
+		return syscall.SIGWINCH
 	}
 	return nil
 }
@@ -398,7 +491,7 @@ func (sh *shell) installSignalDispatch(sig os.Signal) {
 
 func (sh *shell) handleSignal(s os.Signal) {
 	name := ""
-	for _, cand := range []string{"INT", "TERM", "HUP", "QUIT", "USR1", "USR2"} {
+	for _, cand := range []string{"INT", "TERM", "HUP", "QUIT", "USR1", "USR2", "PIPE", "ALRM", "CHLD", "CONT", "TSTP", "WINCH"} {
 		if signalFor(cand) == s {
 			name = cand
 		}
@@ -421,7 +514,10 @@ func (sh *shell) handleSignal(s os.Signal) {
 // trap builtin: trap [cmd sig...] | trap - sig... | trap ” sig... | trap (list)
 func (sh *shell) trapBuiltin(args []string) (value, int) {
 	sh.ensureInit()
-	if len(args) == 0 {
+	if len(args) == 1 && args[0] == "-l" {
+		return value{nil, " 1) SIGHUP\t 2) SIGINT\t 3) SIGQUIT\t15) SIGTERM\n10) SIGUSR1\t12) SIGUSR2\t13) SIGPIPE\t14) SIGALRM\n", "text"}, 0
+	}
+	if len(args) == 0 || (len(args) == 1 && args[0] == "-p") {
 		var names []string
 		sh.trapMu.Lock()
 		for n := range sh.traps {
@@ -430,7 +526,7 @@ func (sh *shell) trapBuiltin(args []string) (value, int) {
 		sort.Strings(names)
 		var b strings.Builder
 		for _, n := range names {
-			fmt.Fprintf(&b, "trap -- %q %s\n", sh.traps[n], n)
+			fmt.Fprintf(&b, "trap -- %s %s\n", shellQuote(sh.traps[n]), n)
 		}
 		sh.trapMu.Unlock()
 		return value{nil, b.String(), "text"}, 0
@@ -503,7 +599,8 @@ type job struct {
 	proc *os.Process
 	exit int
 	// state: Running | Stopped | Done
-	state string
+	state    string
+	notified bool
 }
 
 func (j *job) setProc(p *os.Process) {
@@ -589,13 +686,22 @@ type bgNode struct {
 func nodeRepr(n node) string {
 	switch v := n.(type) {
 	case *simpleNode:
-		return strings.Join(v.words, " ")
+		s := strings.Join(v.words, " ")
+		for op, target := range v.redir {
+			s += " " + op + " " + target
+		}
+		if v.merge {
+			s += " 2>&1"
+		}
+		return s
 	case *pipeNode:
 		parts := []string{}
 		for _, s := range v.stages {
 			parts = append(parts, nodeRepr(s))
 		}
 		return strings.Join(parts, " | ")
+	case *negNode:
+		return "! " + nodeRepr(v.body)
 	case *andOrNode:
 		s := nodeRepr(v.first)
 		for _, r := range v.rest {
@@ -609,13 +715,46 @@ func nodeRepr(n node) string {
 		}
 		return strings.Join(parts, "; ")
 	case *bgNode:
-		return v.repr
+		return v.repr + " &"
 	case *subshellNode:
 		return "( " + nodeRepr(v.body) + " )"
 	case *groupNode:
 		return "{ " + nodeRepr(v.body) + "; }"
 	case *redirNode:
-		return nodeRepr(v.body)
+		s := nodeRepr(v.body)
+		for op, target := range v.redir {
+			s += " " + op + " " + target
+		}
+		return s
+	case *ifNode:
+		s := "if " + nodeRepr(v.cond) + "; then " + nodeRepr(v.then)
+		if v.els != nil {
+			s += "; else " + nodeRepr(v.els)
+		}
+		return s + "; fi"
+	case *forNode:
+		return "for " + v.varName + " in " + strings.Join(v.words, " ") +
+			"; do " + nodeRepr(v.body) + "; done"
+	case *whileNode:
+		kw := "while"
+		if v.until {
+			kw = "until"
+		}
+		return kw + " " + nodeRepr(v.cond) + "; do " + nodeRepr(v.body) + "; done"
+	case *caseNode:
+		var b strings.Builder
+		b.WriteString("case " + v.word + " in ")
+		for _, arm := range v.arms {
+			b.WriteString(strings.Join(arm.patterns, "|") + ") " + nodeRepr(arm.body) + ";; ")
+		}
+		b.WriteString("esac")
+		return b.String()
+	case *funcDefNode:
+		return v.name + "() " + nodeRepr(v.body)
+	case *arithNode:
+		return "(( " + v.expr + " ))"
+	case *arithForNode:
+		return "for (( " + v.header + " )); do " + nodeRepr(v.body) + "; done"
 	default:
 		return "command"
 	}
@@ -654,7 +793,7 @@ func (n *bgNode) exec(sh *shell, in value) (value, int) {
 		case <-timeAfterMs(1):
 		}
 	}
-	if sh.interactive {
+	if sh.interactive || sh.opts.monitor {
 		fmt.Fprintf(sh.stderr, "[%d] %d\n", j.id, j.pid())
 	}
 	return value{nil, "", "text"}, 0
@@ -714,7 +853,7 @@ func (sh *shell) fgBuiltin(args []string) (value, int) {
 		fmt.Fprintln(sh.stderr, "fg: no such job")
 		return value{nil, "", "text"}, 1
 	}
-	if sh.interactive {
+	if sh.interactive || sh.opts.monitor {
 		fmt.Fprintln(sh.stderr, j.cmd)
 	}
 	if j.getState() == "Stopped" {
@@ -745,7 +884,7 @@ func (sh *shell) bgBuiltin(args []string) (value, int) {
 		syscall.Kill(p, syscall.SIGCONT)
 	}
 	j.setState("Running")
-	if sh.interactive {
+	if sh.interactive || sh.opts.monitor {
 		fmt.Fprintf(sh.stderr, "[%d] %s &\n", j.id, j.cmd)
 	}
 	return value{nil, "", "text"}, 0
@@ -864,13 +1003,30 @@ func isTTY(f *os.File) bool {
 
 // expandPS1: \w cwd (~ for home), \u user, \h hostname, \$ #/$, \n, \\.
 func expandPS1(ps1 string) string {
+	return expandPS1Shell(nil, ps1)
+}
+
+func expandPS1Shell(sh *shell, ps1 string) string {
+	if ps1 == "" {
+		if sh != nil {
+			if v, ok := sh.vars["PS1"]; ok {
+				ps1 = v
+			}
+		}
+	}
 	if ps1 == "" {
 		ps1 = `casu\$ `
 	}
-	cwd, _ := os.Getwd()
+	cwd := ""
+	if sh != nil && sh.cwdLogical != "" {
+		cwd = sh.cwdLogical
+	} else {
+		cwd, _ = os.Getwd()
+	}
 	home := os.Getenv("HOME")
+	displayCwd := cwd
 	if home != "" && (cwd == home || strings.HasPrefix(cwd, home+"/")) {
-		cwd = "~" + strings.TrimPrefix(cwd, home)
+		displayCwd = "~" + strings.TrimPrefix(cwd, home)
 	}
 	user := os.Getenv("USER")
 	if user == "" {
@@ -885,23 +1041,48 @@ func expandPS1(ps1 string) string {
 		dollar = "#"
 	}
 	r := strings.NewReplacer(
-		`\w`, cwd, `\u`, user, `\h`, host, `\$`, dollar,
-		`\n`, "\n", `\\`, `\`,
+		`\w`, displayCwd, `\W`, filepath.Base(cwd), `\u`, user, `\h`, host,
+		`\H`, func() string { h, _ := os.Hostname(); return h }(),
+		`\$`, dollar, `\n`, "\n", `\s`, "cash", `\\`, `\`,
 	)
-	return r.Replace(ps1)
+	out := r.Replace(ps1)
+	// promptvars: $var and $(...) in PS1 expand (default on)
+	if sh != nil && sh.shoptOn("promptvars") && strings.Contains(out, "$") {
+		var b strings.Builder
+		for i := 0; i < len(out); i++ {
+			if out[i] == '$' && i+1 < len(out) {
+				v, n := sh.expandDollar(out[i:])
+				if n > 1 {
+					b.WriteString(v)
+					i += n - 1
+					continue
+				}
+			}
+			b.WriteByte(out[i])
+		}
+		out = b.String()
+	}
+	return out
 }
 
 // needsInput: incomplete construct -> read a continuation line.
 func needsInput(src string) bool {
-	trimmed := strings.TrimRight(src, " \t")
+	return needsInputOpts(src, nil)
+}
+
+func needsInputOpts(src string, sh *shell) bool {
+	trimmed := strings.TrimRight(src, " \t\n")
 	if strings.HasSuffix(trimmed, "\\") && !strings.HasSuffix(trimmed, "\\\\") {
-		return true
+		// trailing backslash-newline continuation, unless the
+		// backslash is inside single quotes (approx: quote scan
+		// below would catch unterminated quote anyway)
+		if !strings.Contains(trimmed, "'") {
+			return true
+		}
 	}
-	// heredoc pending?
 	if _, _, err := extractHeredocs(src); err != nil && strings.Contains(err.Error(), "unterminated heredoc") {
 		return true
 	}
-	// unterminated quote / trailing operator / keyword balance
 	inS, inD := false, false
 	for i := 0; i < len(src); i++ {
 		c := src[i]
@@ -936,8 +1117,11 @@ func needsInput(src string) bool {
 			return true
 		}
 	}
-	// keyword/paren balance on words outside quotes (approx via rlex)
-	toks, err := rlex(src)
+	lo := lexOpts{comments: true, extglob: true}
+	if sh != nil {
+		lo = sh.lexOpts()
+	}
+	toks, err := rlexOpts(src, lo)
 	if err != nil {
 		return true
 	}
@@ -945,22 +1129,49 @@ func needsInput(src string) bool {
 	pairs := map[string]string{"if": "fi", "for": "done", "while": "done", "until": "done", "case": "esac"}
 	closers := map[string]bool{"fi": true, "done": true, "esac": true}
 	paren, brace := 0, 0
-	for _, t := range toks {
+	for idx, t := range toks {
 		if t.kind == "op" {
 			switch t.val {
 			case "(":
 				paren++
 			case ")":
 				paren--
-			case "{":
-				brace++
-			case "}":
-				brace--
+			}
+			continue
+		}
+		// { } are words now; only standalone group braces count,
+		// and only in command position (start, or after ;/then/do)
+		if t.val == "{" || t.val == "}" {
+			commandPos := idx == 0
+			if idx > 0 {
+				prev := toks[idx-1]
+				commandPos = prev.val == ";" || prev.val == "then" ||
+					prev.val == "do" || prev.val == "else" || prev.val == ")" ||
+					prev.val == "&&" || prev.val == "||" || prev.val == "|"
+			}
+			if commandPos {
+				if t.val == "{" {
+					brace++
+				} else {
+					brace--
+				}
 			}
 			continue
 		}
 		if _, ok := pairs[t.val]; ok {
-			depth[t.val]++
+			// only count keywords in command-ish position:
+			// echo if / echo done must not unbalance
+			commandPos := idx == 0
+			if idx > 0 {
+				prev := toks[idx-1]
+				commandPos = prev.val == ";" || prev.val == "then" ||
+					prev.val == "do" || prev.val == "else" ||
+					prev.val == "&&" || prev.val == "||" || prev.val == "|" ||
+					prev.val == "(" || prev.val == "{" || prev.val == "!"
+			}
+			if commandPos {
+				depth[t.val]++
+			}
 		}
 		if closers[t.val] {
 			for open, close := range pairs {
@@ -983,24 +1194,32 @@ func needsInput(src string) bool {
 }
 
 // runInteractive: prompt (PS1/PS2) to promptOut (stderr in main, so
-// stdout stays clean), basic line editing = stdin scanner +
-// continuation accumulation. returns final exit code (pre EXIT trap).
+// stdout stays clean), basic line editing, continuation
+// accumulation, ignoreeof (EOF needs IGNOREEOF consecutive hits,
+// default 10). errexit/nounset do not exit the interactive loop.
+// returns final exit code (pre EXIT trap).
 func (sh *shell) runInteractive(in io.Reader, promptOut io.Writer) int {
-	sh.interactive = true
+	sh.setInteractive()
 	sh.ensureInit()
-	// opt-in test flag: launch banner on stdout before the first
-	// prompt (launch.go); default off, stdout stays clean
 	sh.maybeLaunchBanner()
-	// interactive shell survives ctrl-c; foreground children get it
-	// via the tty process group. a user INT trap overrides.
 	sh.installSignalDispatch(syscall.SIGINT)
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	if sh.stdin == nil {
+		sh.stdin = in
+	}
+	if sh.stdinBuf == nil {
+		sh.stdinBuf = bufio.NewReader(in)
+	}
+	reader := sh.stdinBuf
 	exit := 0
 	var pending string
+	eofCount := 0
+	savedKind := sh.sourceKind
+	sh.sourceKind = "interactive"
+	defer func() { sh.sourceKind = savedKind }()
 	for {
 		if pending == "" {
-			fmt.Fprint(promptOut, expandPS1(os.Getenv("PS1")))
+			sh.notifyJobs()
+			fmt.Fprint(promptOut, expandPS1Shell(sh, os.Getenv("PS1")))
 		} else {
 			ps2 := os.Getenv("PS2")
 			if ps2 == "" {
@@ -1008,29 +1227,68 @@ func (sh *shell) runInteractive(in io.Reader, promptOut io.Writer) int {
 			}
 			fmt.Fprint(promptOut, ps2)
 		}
-		if !sc.Scan() {
+		line, err := reader.ReadString('\n')
+		if line == "" && err != nil {
+			// EOF
+			if sh.opts.ignoreeof {
+				eofCount++
+				limit := 10
+				if v := sh.varGetRaw("IGNOREEOF"); v != "" {
+					if n, err := strconv.Atoi(v); err == nil {
+						limit = n
+					}
+				}
+				if limit > 10 {
+					limit = 10
+				}
+				if limit <= 0 {
+					limit = 10
+				}
+				if eofCount < limit {
+					fmt.Fprintln(promptOut, "Use \"exit\" to leave the shell.")
+					continue
+				}
+			}
 			break
 		}
-		line := sc.Text()
+		eofCount = 0
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
 		if pending == "" {
 			pending = line
 		} else {
 			pending += "\n" + line
 		}
-		if needsInput(pending) {
+		if needsInputOpts(pending, sh) {
+			if err != nil {
+				// EOF mid-construct: run what we have, parser
+				// reports the syntax error
+				src := pending
+				pending = ""
+				sh.inInteractiveLoop = true
+				exit = sh.runLine(src)
+				sh.inInteractiveLoop = false
+				break
+			}
 			continue
 		}
 		src := pending
 		pending = ""
 		sh.maybeOrientPrompt(src)
+		sh.inInteractiveLoop = true
 		exit = sh.runLine(src)
+		sh.inInteractiveLoop = false
 		if sh.exitFlag {
 			exit = sh.exitCode
 			break
 		}
+		if err != nil {
+			break
+		}
 	}
 	if pending != "" {
+		sh.inInteractiveLoop = true
 		exit = sh.runLine(pending)
+		sh.inInteractiveLoop = false
 		if sh.exitFlag {
 			exit = sh.exitCode
 		}

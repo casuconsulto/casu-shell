@@ -4,15 +4,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -123,12 +126,14 @@ func expandAt(s string) (string, int) {
 }
 
 type command struct {
-	env        map[string]string
-	args       []string
-	redirect   map[string]string // > >> < 2>
-	mergeErr   bool
-	heredoc    string
-	hasHeredoc bool
+	env         map[string]string
+	args        []string
+	redirect    map[string]string // > >> < 2>
+	mergeErr    bool
+	clobber     bool
+	stdoutToErr bool
+	heredoc     string
+	hasHeredoc  bool
 }
 type pipeline struct{ cmds []*command }
 type sequence struct {
@@ -615,11 +620,13 @@ type shell struct {
 	positional   []string
 	lastExit     int
 	breakFlag    bool
+	continueFlag bool
 	returnFlag   bool
 	surfaced     map[string]bool
 	ext          *extHost
 	depth        int
 	interactive  bool
+	login        bool
 	zero         string
 	traps        map[string]string
 	trapMu       *sync.Mutex
@@ -639,7 +646,39 @@ type shell struct {
 	session           string
 	orientDoneSession bool // casu orient ran in this session
 	launchBannerShown bool // CASU_SHELL_LAUNCH_STDOUT banner printed
-	xtrace            bool
+	// cash phases 1-2: shared options + execution context
+	opts              shellOptions
+	optsInit          bool
+	shopts            map[string]bool
+	aliases           map[string]string
+	exported          map[string]bool
+	readonlyVars      map[string]bool
+	hashTable         map[string]string
+	exemptDepth       int // errexit/ERR-exempt context nesting
+	trapDepth         int // function/subshell/stage/subst nesting for trap inheritance
+	funcDepth         int
+	loopDepth         int
+	pipeDepth         int
+	pipeStatus        []int
+	inTrap            int
+	sourceKind        string // c | script | stdin | interactive | eval | source | subst | rc
+	inInteractiveLoop bool
+	expandErr         string
+	expandFatal       bool
+	expandFailglob    bool
+	expandFatalCode   int
+	substExit         int
+	cwdLogical        string
+	stdin             io.Reader
+	stdinBuf          *bufio.Reader
+	lineno            int
+	startTime         time.Time
+	localStack        []map[string]*string // saved locals per function call
+	breakLevels       int
+	contLevels        int
+	dirStack          []string
+	stdinBlocked      bool
+	suppressAfter     bool
 }
 
 func (sh *shell) ensureInit() {
@@ -667,7 +706,67 @@ func (sh *shell) ensureInit() {
 	if sh.stderr == nil {
 		sh.stderr = os.Stderr
 	}
+	if !sh.optsInit {
+		sh.opts = defaultOptions()
+		sh.optsInit = true
+		if _, ok := os.LookupEnv("POSIXLY_CORRECT"); ok {
+			sh.opts.posix = true
+		}
+	}
+	if sh.shopts == nil {
+		sh.shopts = copyMap(shoptDefaults)
+	}
+	if sh.aliases == nil {
+		sh.aliases = map[string]string{}
+	}
+	if sh.exported == nil {
+		sh.exported = map[string]bool{}
+	}
+	if sh.readonlyVars == nil {
+		sh.readonlyVars = map[string]bool{}
+	}
+	if sh.hashTable == nil {
+		sh.hashTable = map[string]string{}
+	}
+	if sh.pipeStatus == nil {
+		sh.pipeStatus = []int{0}
+	}
+	if sh.cwdLogical == "" {
+		if pwd := os.Getenv("PWD"); pwd != "" && filepath.IsAbs(pwd) {
+			if cwd, err := os.Getwd(); err == nil {
+				if resolved, err := filepath.EvalSymlinks(pwd); err == nil && resolved == cwd {
+					sh.cwdLogical = pwd
+				}
+			}
+		}
+		if sh.cwdLogical == "" {
+			sh.cwdLogical, _ = os.Getwd()
+		}
+	}
+	if sh.startTime.IsZero() {
+		sh.startTime = time.Now()
+	}
+	if sh.sourceKind == "" {
+		sh.sourceKind = "c"
+	}
 	sh.sessionID()
+}
+
+// setInteractive applies interactive defaults (histexpand,
+// history, emacs on unless vi) once the shell knows it is
+// interactive.
+func (sh *shell) setInteractive() {
+	sh.ensureInit()
+	if sh.interactive {
+		return
+	}
+	sh.interactive = true
+	sh.opts.histexpand = true
+	sh.opts.history = true
+	if !sh.opts.vi {
+		sh.opts.emacs = true
+	}
+	sh.shopts["expand_aliases"] = true
 }
 
 func (sh *shell) runLine(line string) int {
@@ -677,40 +776,175 @@ func (sh *shell) runLine(line string) int {
 	return sh.runLineInner(line)
 }
 
+// runLineInner executes a program chunk by chunk: a chunk is one
+// complete command (possibly multi-line: if/for/while/case,
+// heredoc, quotes, trailing operators). chunking is what makes
+// alias definitions, extglob toggles, verbose, onecmd, and
+// set -v take effect on the next command the way bash's
+// read-parse-execute loop does, and keeps the gate at invocation:
+// orient/classification surface once, never mid-script prompts.
 func (sh *shell) runLineInner(line string) int {
 	if strings.TrimSpace(line) == "" {
 		return sh.lastExit
 	}
 	sh.ensureInit()
 	sh.refreshState()
-	prog, err := parseProgram(line)
-	if err != nil {
-		fmt.Fprintln(sh.stderr, "casu-shell:", err)
-		return 2
-	}
 	sh.depth++
-	_, exit := prog.exec(sh, value{nil, "", "text"})
+	code := sh.runProgram(line, sh.sourceKind)
 	sh.depth--
 	if sh.exitFlag {
-		exit = sh.exitCode
+		code = sh.exitCode
 	}
-	sh.lastExit = exit
+	sh.lastExit = code
+	return code
+}
+
+// runProgram executes src as complete-command chunks under the
+// given source kind (c/script/stdin/...), honoring noexec,
+// verbose, and onecmd.
+func (sh *shell) runProgram(src, kind string) int {
+	sh.ensureInit()
+	savedKind := sh.sourceKind
+	sh.sourceKind = kind
+	defer func() { sh.sourceKind = savedKind }()
+	exit := sh.lastExit
+	for _, chunk := range splitChunks(src, sh) {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
+		sh.lineno++
+		sh.notifyJobs()
+		if sh.opts.verbose {
+			// print input lines as read, to stderr
+			fmt.Fprint(sh.stderr, chunk)
+			if !strings.HasSuffix(chunk, "\n") {
+				fmt.Fprintln(sh.stderr)
+			}
+		}
+		prog, err := parseProgramOpts(chunk, sh)
+		if err != nil {
+			fmt.Fprintln(sh.stderr, "cash:", err)
+			sh.lastExit = 2
+			return 2
+		}
+		if sh.opts.noexec && !sh.inInteractiveLoop {
+			continue // parse only; syntax errors above still report
+		}
+		_, exit = sh.execAndAfter(prog, value{nil, "", "text"})
+		sh.lastExit = exit
+		if sh.exitFlag {
+			return sh.exitCode
+		}
+		if sh.returnFlag {
+			break
+		}
+		if sh.opts.onecmd && (kind == "script" || kind == "stdin") {
+			break
+		}
+	}
 	return exit
 }
 
+// splitChunks splits a program into complete commands using the
+// same completeness check as the interactive continuation prompt.
+func splitChunks(src string, sh *shell) []string {
+	lines := strings.SplitAfter(src, "\n")
+	var chunks []string
+	var cur strings.Builder
+	for _, line := range lines {
+		cur.WriteString(line)
+		if !needsInputOpts(cur.String(), sh) {
+			chunks = append(chunks, cur.String())
+			cur.Reset()
+		}
+	}
+	if cur.Len() > 0 {
+		chunks = append(chunks, cur.String())
+	}
+	return chunks
+}
+
+// notifyJobs prints job-completion notices when monitor or
+// notify is on (bash -b/-m), before the next command.
+func (sh *shell) notifyJobs() {
+	if !sh.opts.monitor && !sh.opts.notify {
+		return
+	}
+	sh.ensureInit()
+	for _, j := range sh.jobs.all() {
+		if j.getState() == "Done" && !j.notified {
+			j.notified = true
+			fmt.Fprintf(sh.stderr, "[%d]+ Done %s\n", j.id, j.cmd)
+		}
+	}
+}
+
+// rawAssignment reports whether a raw word is a syntactically
+// valid assignment name=value (before expansion; quoted
+// "FOO=bar" is not an assignment).
+func rawAssignment(raw string) (string, string, bool) {
+	k, v, ok := strings.Cut(raw, "=")
+	if !ok || !validName(k) {
+		return "", "", false
+	}
+	return k, v, true
+}
+
 func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
-	var args []string
+	sh.ensureInit()
+	sh.expandErr, sh.expandFatal, sh.expandFailglob, sh.expandFatalCode = "", false, false, 0
+	sh.substExit = 0
+	// assignment words: leading ones always; with keyword (-k),
+	// assignment words anywhere in the command
+	var assignments []struct{ k, v string }
+	var restRaw []string
+	seenCommand := false
 	for _, w := range sn.words {
+		if k, vRaw, ok := rawAssignment(w); ok && (!seenCommand || sh.opts.keyword) {
+			assignments = append(assignments, struct{ k, v string }{k, sh.expandAssignValue(vRaw)})
+			continue
+		}
+		seenCommand = true
+		restRaw = append(restRaw, w)
+	}
+	// expand command words; assignment-like args to declare-family
+	// builtins expand without splitting/glob, as bash
+	var args []string
+	declareFamily := false
+	if len(restRaw) > 0 {
+		switch restRaw[0] {
+		case "declare", "typeset", "local", "export", "readonly":
+			declareFamily = true
+		}
+	}
+	for idx, w := range restRaw {
+		if declareFamily && idx > 0 {
+			if k, vRaw, ok := rawAssignment(w); ok {
+				args = append(args, k+"="+sh.expandAssignValue(vRaw))
+				continue
+			}
+		}
 		args = append(args, sh.expandWord(w)...)
 	}
 	redir := map[string]string{}
 	for k, v := range sn.redir {
 		expanded := sh.expandWord(v)
-		if len(expanded) > 0 {
+		if len(expanded) > 1 {
+			fmt.Fprintf(sh.stderr, "cash: %s: ambiguous redirect\n", v)
+			return value{nil, "", "text"}, 1
+		}
+		if len(expanded) == 1 {
 			redir[k] = expanded[0]
 		}
 	}
-	cmd := &command{env: map[string]string{}, args: args, redirect: redir, mergeErr: sn.merge}
+	if sh.expandErr != "" {
+		return value{nil, "", "text"}, sh.expansionFailure()
+	}
+	cmd := &command{env: map[string]string{}, args: args, redirect: redir,
+		mergeErr: sn.merge, clobber: sn.clobber, stdoutToErr: sn.stdoutToErr}
+	for _, a := range assignments {
+		cmd.env[a.k] = a.v
+	}
 	if sn.heredoc != nil {
 		cmd.heredoc = sh.heredocText(sn.heredoc)
 		cmd.hasHeredoc = true
@@ -718,13 +952,47 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 			in = value{nil, cmd.heredoc, "text"}
 		}
 	}
-	for len(cmd.args) > 0 {
-		if k, v, ok := strings.Cut(cmd.args[0], "="); ok && validName(k) {
-			cmd.env[k] = v
-			cmd.args = cmd.args[1:]
-			continue
+	if sn.hasHerestr {
+		cmd.heredoc = sh.expandWordNoSplit(sn.herestring) + "\n"
+		cmd.hasHeredoc = true
+		if in.objects == nil && in.text == "" {
+			in = value{nil, cmd.heredoc, "text"}
 		}
-		break
+		if sh.expandErr != "" {
+			return value{nil, "", "text"}, sh.expansionFailure()
+		}
+	}
+	if sh.expandErr != "" {
+		return value{nil, "", "text"}, sh.expansionFailure()
+	}
+	// assignment-only command: assignments persist, status is
+	// the last command substitution's status (bash)
+	if len(cmd.args) == 0 {
+		if code, ok := sh.prepareRedirects(cmd); !ok {
+			return value{nil, "", "text"}, code
+		}
+		for _, a := range assignments {
+			if sh.readonlyVars[a.k] {
+				// readonly assignment exits a non-interactive
+				// shell (bash), code 1
+				sh.expandError(fmt.Sprintf("%s: readonly variable", a.k), true)
+				sh.expandFatalCode = 1
+				return value{nil, "", "text"}, sh.expansionFailure()
+			}
+			sh.setVar(a.k, a.v)
+		}
+		if sh.expandErr != "" {
+			return value{nil, "", "text"}, sh.expansionFailure()
+		}
+		sh.debugTrap()
+		sh.xtracePrint(assignments, nil)
+		code := sh.substExit
+		sh.lastExit = code
+		if sh.pipeDepth == 0 {
+			sh.pipeStatus = []int{code}
+		}
+		sh.emit(cmd, value{nil, "", "text"})
+		return value{nil, "", "text"}, code
 	}
 	class := classify(cmd)
 	start := time.Now()
@@ -741,14 +1009,20 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 			return out, code
 		}
 	}
-	if sh.xtrace && len(cmd.args) > 0 {
-		ps4 := os.Getenv("PS4")
-		if ps4 == "" {
-			ps4 = "+ "
-		}
-		fmt.Fprintln(sh.stderr, ps4+strings.Join(cmd.args, " "))
+	// redirect pre-checks after the veto (a denied command must
+	// not touch its redirect target), before execution (bash
+	// truncates > before running, noclobber refuses)
+	if code, ok := sh.prepareRedirects(cmd); !ok {
+		return value{nil, "", "text"}, code
 	}
-	out, code := sh.execCmd(cmd, in)
+	sh.debugTrap()
+	sh.xtracePrint(assignments, cmd.args)
+	// prefix assignments: visible to the command (function,
+	// builtin, external), restored after — except posix special
+	// builtins, where they persist
+	restore := sh.applyPrefixAssignments(assignments, cmd)
+	out, code := sh.execCmdRedirected(cmd, in)
+	restore()
 	sh.fireHookArgs("exec.post", class, strings.Join(cmd.args, " "), code, cmd.args, cmd.redirect)
 	if code == 0 && isOrientRun(cmd.args) {
 		sh.markOrientRun()
@@ -761,13 +1035,216 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 	}
 	record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(cmd.args, " "), "class": class, "verdict": "valid", "doc": doc, "cwd": cwd, "exit": code, "ms": time.Since(start).Milliseconds(), "kind": out.kind, "sha256": hex.EncodeToString(sum[:]), "doctor": sh.doctor, "tx": sh.tx})
 	sh.lastExit = code
+	if sh.pipeDepth == 0 {
+		sh.pipeStatus = []int{code}
+	}
 	if len(cmd.args) > 0 && cmd.args[0] != "friction" {
 		sh.lastCmd, sh.lastClass, sh.lastCmdExit = strings.Join(cmd.args, " "), class, code
 	}
-	// emit only at top level pipeline end: caller pipeNode passes through;
-	// simple commands emit here unless piped (depth marker via in.kind)
 	sh.emit(cmd, out)
 	return out, code
+}
+
+// expandAssignValue expands an assignment value: tilde after
+// leading ~ and after :, no splitting, no glob.
+func (sh *shell) expandAssignValue(vRaw string) string {
+	parts := strings.Split(vRaw, ":")
+	for i, p := range parts {
+		if strings.HasPrefix(p, "~") && (i == 0 || true) {
+			parts[i] = sh.expandWordNoSplit(p)
+		} else {
+			parts[i] = sh.expandWordNoSplit(p)
+		}
+	}
+	return strings.Join(parts, ":")
+}
+
+// prepareRedirects validates and pre-truncates redirects.
+// returns (code, false) when the command must not run.
+func (sh *shell) prepareRedirects(cmd *command) (int, bool) {
+	if target, ok := cmd.redirect["<"]; ok && !cmd.hasHeredoc {
+		if _, err := os.Stat(target); err != nil {
+			fmt.Fprintf(sh.stderr, "cash: %s: No such file or directory\n", target)
+			return 1, false
+		}
+	}
+	if target, ok := cmd.redirect[">"]; ok {
+		if sh.opts.noclobber && !cmd.clobber {
+			if info, err := os.Stat(target); err == nil &&
+				info.Mode()&os.ModeCharDevice == 0 {
+				fmt.Fprintf(sh.stderr, "cash: %s: cannot overwrite existing file\n", target)
+				return 1, false
+			}
+		}
+		f, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if err != nil {
+			fmt.Fprintf(sh.stderr, "cash: %s: %s\n", target, errText(err))
+			return 1, false
+		}
+		f.Close()
+	}
+	if target, ok := cmd.redirect[">>"]; ok {
+		f, err := os.OpenFile(target, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			fmt.Fprintf(sh.stderr, "cash: %s: %s\n", target, errText(err))
+			return 1, false
+		}
+		f.Close()
+	}
+	for _, key := range []string{"2>", "2>>"} {
+		if target, ok := cmd.redirect[key]; ok {
+			flag := os.O_CREATE | os.O_TRUNC | os.O_WRONLY
+			if key == "2>>" {
+				flag = os.O_CREATE | os.O_APPEND | os.O_WRONLY
+			}
+			f, err := os.OpenFile(target, flag, 0o644)
+			if err != nil {
+				fmt.Fprintf(sh.stderr, "cash: %s: %s\n", target, errText(err))
+				return 1, false
+			}
+			f.Close()
+		}
+	}
+	return 0, true
+}
+
+func errText(err error) string {
+	if os.IsNotExist(err) {
+		return "No such file or directory"
+	}
+	if os.IsPermission(err) {
+		return "Permission denied"
+	}
+	return err.Error()
+}
+
+func (sh *shell) xtracePrint(assignments []struct{ k, v string }, args []string) {
+	if !sh.opts.xtrace {
+		return
+	}
+	ps4 := os.Getenv("PS4")
+	if ps4 == "" {
+		if v, ok := sh.vars["PS4"]; ok {
+			ps4 = v
+		}
+	}
+	if ps4 == "" {
+		ps4 = "+ "
+	} else {
+		// expand $LINENO etc in PS4
+		var b strings.Builder
+		for i := 0; i < len(ps4); i++ {
+			if ps4[i] == '$' {
+				v, n := sh.expandDollar(ps4[i:])
+				b.WriteString(v)
+				i += n - 1
+			} else {
+				b.WriteByte(ps4[i])
+			}
+		}
+		ps4 = b.String()
+	}
+	// bash replicates PS4's first character per nesting depth
+	if sh.funcDepth > 0 && len(ps4) > 0 {
+		ps4 = strings.Repeat(ps4[:1], sh.funcDepth) + ps4
+	}
+	var parts []string
+	for _, a := range assignments {
+		parts = append(parts, a.k+"="+shellQuote(a.v))
+	}
+	parts = append(parts, args...)
+	fmt.Fprintln(sh.stderr, ps4+strings.Join(parts, " "))
+}
+
+var specialBuiltins = map[string]bool{
+	".": true, ":": true, "break": true, "continue": true,
+	"eval": true, "exec": true, "exit": true, "export": true,
+	"readonly": true, "return": true, "set": true, "shift": true,
+	"trap": true, "unset": true,
+}
+
+// applyPrefixAssignments sets prefix assignment vars for the
+// duration of the command and returns the restore func.
+func (sh *shell) applyPrefixAssignments(assignments []struct{ k, v string }, cmd *command) func() {
+	if len(assignments) == 0 {
+		return func() {}
+	}
+	if sh.opts.posix && len(cmd.args) > 0 && specialBuiltins[cmd.args[0]] {
+		for _, a := range assignments {
+			sh.setVar(a.k, a.v)
+		}
+		return func() {}
+	}
+	type saved struct {
+		k        string
+		val      string
+		hadVar   bool
+		envVal   string
+		hadEnv   bool
+		exported bool
+	}
+	var saves []saved
+	for _, a := range assignments {
+		old, hadVar := sh.vars[a.k]
+		envVal, hadEnv := os.LookupEnv(a.k)
+		saves = append(saves, saved{a.k, old, hadVar, envVal, hadEnv, sh.exported[a.k]})
+		sh.vars[a.k] = a.v
+		sh.exported[a.k] = true
+		os.Setenv(a.k, a.v)
+	}
+	return func() {
+		for _, s := range saves {
+			if s.hadVar {
+				sh.vars[s.k] = s.val
+			} else {
+				delete(sh.vars, s.k)
+			}
+			if s.hadEnv {
+				os.Setenv(s.k, s.envVal)
+			} else {
+				os.Unsetenv(s.k)
+			}
+			if s.exported {
+				sh.exported[s.k] = true
+			} else {
+				delete(sh.exported, s.k)
+			}
+		}
+	}
+}
+
+// execCmdRedirected runs execCmd with 2>/2>> and >&2 applied to
+// the shell's stderr/stdout for builtins; external commands get
+// the same through their own wiring in execCmd.
+// execCmdRedirected runs execCmd with 2>/2>> and >&2 applied to
+// the shell's stderr/stdout for builtins; external commands get
+// the same through their own wiring in execCmd.
+func (sh *shell) execCmdRedirected(cmd *command, in value) (value, int) {
+	if target, ok := cmd.redirect["<"]; ok && !cmd.hasHeredoc {
+		if b, err := os.ReadFile(target); err == nil {
+			savedPending, savedSrc := sh.pendingStdin, sh.lastReadSrc
+			sh.pendingStdin, sh.lastReadSrc = string(b), string(b)
+			defer func() { sh.pendingStdin, sh.lastReadSrc = savedPending, savedSrc }()
+			if in.objects == nil && in.text == "" {
+				in = value{nil, string(b), "text"}
+			}
+		}
+	}
+	var errFile *os.File
+	if target, ok := cmd.redirect["2>"]; ok {
+		errFile, _ = os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	} else if target, ok := cmd.redirect["2>>"]; ok {
+		errFile, _ = os.OpenFile(target, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	}
+	if errFile != nil {
+		saved := sh.stderr
+		sh.stderr = errFile
+		out, code := sh.execCmd(cmd, in)
+		sh.stderr = saved
+		errFile.Close()
+		return out, code
+	}
+	return sh.execCmd(cmd, in)
 }
 
 func (sh *shell) emit(cmd *command, out value) {
@@ -784,31 +1261,74 @@ func (sh *shell) emit(cmd *command, out value) {
 		}
 		return
 	}
+	if cmd.stdoutToErr {
+		fmt.Fprint(sh.stderr, text)
+		return
+	}
+	if cmd.mergeErr {
+		// 2>&1 with no file redirect: stderr already merged for
+		// external commands; builtin output stays on stdout
+		fmt.Fprint(sh.stdout, text)
+		return
+	}
 	fmt.Fprint(sh.stdout, text)
 }
 
 func isBuiltin(name string) bool {
 	switch name {
-	case "cd", "export", "pwd", "echo", "break", "return", "shift", "local",
-		"declare", "typeset", "set", "test", "[", "true", "false", "count",
-		"json", "where", "trap", "jobs", "fg", "bg", "wait", "kill", "exit",
-		"exec", "command", "type", "alias", "unalias", "umask", "hash",
-		"readonly", "read", "eval", ".", "source", "friction", "rag":
+	case "cd", "export", "pwd", "echo", "printf", "break", "continue",
+		"return", "shift", "local", "declare", "typeset", "set",
+		"shopt", "test", "[", "true", "false", ":", "count",
+		"json", "where", "trap", "jobs", "fg", "bg", "wait", "kill",
+		"exit", "exec", "command", "type", "alias", "unalias",
+		"umask", "hash", "readonly", "unset", "read", "eval", ".",
+		"source", "friction", "rag", "help", "dirs", "pushd", "popd",
+		"history", "fc", "getopts", "let", "enable", "builtin",
+		"caller", "times", "ulimit", "compgen", "complete", "compopt",
+		"bind", "suspend", "disown", "logout":
 		return true
 	}
 	return false
 }
 
-// read [var...]: one line from heredoc/pipeline stdin, split on blanks.
+// read [-r] [-p prompt] [-a array] [var...]: one line from
+// heredoc/pipeline/redirect stdin, else the shell's stdin.
 func (sh *shell) readBuiltin(args []string, in value) (value, int) {
 	var vars []string
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
+	raw := false
+	arrayVar := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if len(vars) == 0 && strings.HasPrefix(a, "-") && a != "-" {
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'r':
+					raw = true
+				case 'p':
+					if j+1 < len(a) {
+						j = len(a)
+					} else if i+1 < len(args) {
+						i++
+						fmt.Fprint(sh.stderr, args[i])
+					}
+				case 'a':
+					if i+1 < len(args) {
+						i++
+						arrayVar = args[i]
+					}
+					j = len(a)
+				case 't', 'n', 'N', 'u', 'd':
+					if i+1 < len(args) {
+						i++
+					}
+					j = len(a)
+				}
+			}
 			continue
 		}
 		vars = append(vars, a)
 	}
-	if len(vars) == 0 {
+	if len(vars) == 0 && arrayVar == "" {
 		vars = []string{"REPLY"}
 	}
 	src := sh.pendingStdin
@@ -816,233 +1336,190 @@ func (sh *shell) readBuiltin(args []string, in value) (value, int) {
 		src = in.text
 		sh.lastReadSrc = in.text
 	}
-	if src == "" {
-		sh.lastReadSrc = ""
-		return value{nil, "", "text"}, 1
+	var line string
+	if src != "" {
+		var rest string
+		line, rest, _ = strings.Cut(src, "\n")
+		sh.pendingStdin = rest
+		if rest == "" && !strings.HasSuffix(src, "\n") && line == "" {
+			return value{nil, "", "text"}, 1
+		}
+	} else {
+		// shell stdin (script/-c reading data, interactive)
+		if sh.stdin == nil {
+			sh.lastReadSrc = ""
+			return value{nil, "", "text"}, 1
+		}
+		if sh.stdinBuf == nil {
+			sh.stdinBuf = bufio.NewReader(sh.stdin)
+		}
+		l, err := sh.stdinBuf.ReadString('\n')
+		if l == "" && err != nil {
+			return value{nil, "", "text"}, 1
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(l, "\n"), "\r")
+		if err != nil && line == "" {
+			return value{nil, "", "text"}, 1
+		}
 	}
-	line, rest, _ := strings.Cut(src, "\n")
-	sh.pendingStdin = rest
-	fields := strings.Fields(line)
+	if !raw {
+		// backslash escapes next char; trailing backslash joins
+		var b strings.Builder
+		for i := 0; i < len(line); i++ {
+			if line[i] == '\\' && i+1 < len(line) {
+				i++
+			}
+			b.WriteByte(line[i])
+		}
+		line = b.String()
+	}
+	ifs := sh.varGetRaw("IFS")
+	fields := splitIFS(line, ifs)
+	if arrayVar != "" {
+		// no array type in cash vars; store space-joined and
+		// name[0..] pseudo-vars for ${name[n]}-less access
+		sh.setVar(arrayVar, strings.Join(fields, " "))
+		for i, f := range fields {
+			sh.vars[fmt.Sprintf("%s[%d]", arrayVar, i)] = f
+		}
+		return value{nil, "", "text"}, 0
+	}
 	for i, v := range vars {
 		if i == len(vars)-1 && len(fields) > i {
-			sh.vars[v] = strings.Join(fields[i:], " ")
+			// last var gets the remainder, IFS-trimmed at edges
+			sh.setVar(v, strings.Join(fields[i:], " "))
 		} else if i < len(fields) {
-			sh.vars[v] = fields[i]
+			sh.setVar(v, fields[i])
 		} else {
-			sh.vars[v] = ""
+			sh.setVar(v, "")
 		}
 	}
 	return value{nil, "", "text"}, 0
 }
 
-func (sh *shell) execCmd(cmd *command, in value) (value, int) {
-	if len(cmd.args) == 0 {
-		for k, v := range cmd.env {
-			sh.vars[k] = v
+func splitIFS(s, ifs string) []string {
+	if ifs == "" {
+		if s == "" {
+			return nil
 		}
+		return []string{s}
+	}
+	var fields []string
+	i := 0
+	for i < len(s) {
+		for i < len(s) && strings.IndexByte(ifs, s[i]) >= 0 &&
+			(s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		start := i
+		for i < len(s) && strings.IndexByte(ifs, s[i]) < 0 {
+			i++
+		}
+		fields = append(fields, s[start:i])
+		if i < len(s) && !(s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
+			i++ // non-whitespace delimiter
+		}
+	}
+	return fields
+}
+
+func (sh *shell) execCmd(cmd *command, in value) (value, int) {
+	return sh.execCmdMode(cmd, in, true)
+}
+
+// execCmdNoFunc: command builtin path, functions bypassed.
+func (sh *shell) execCmdNoFunc(cmd *command, in value) (value, int) {
+	return sh.execCmdMode(cmd, in, false)
+}
+
+func (sh *shell) execCmdMode(cmd *command, in value, allowFunc bool) (value, int) {
+	sh.ensureInit()
+	if len(cmd.args) == 0 {
 		return value{nil, "", "text"}, 0
 	}
-	if body, ok := sh.funcs[cmd.args[0]]; ok {
-		saved := sh.positional
-		sh.positional = cmd.args[1:]
-		out, code := body.exec(sh, in)
-		if out.objects == nil {
-			out.text = "" // already emitted by inner commands
+	if allowFunc {
+		if body, ok := sh.funcs[cmd.args[0]]; ok {
+			return sh.callFunction(cmd.args[0], body, cmd, in)
 		}
-		sh.positional = saved
-		sh.returnFlag = false
-		return out, code
 	}
 	if out, code, ok := sh.extBuiltin(cmd, in); ok {
 		return out, code
 	}
-	switch cmd.args[0] {
-	case "cd":
-		dir := os.Getenv("HOME")
-		if len(cmd.args) > 1 {
-			dir = cmd.args[1]
-		}
-		if err := os.Chdir(dir); err != nil {
-			fmt.Fprintln(sh.stderr, "cd:", err)
-			return value{nil, "", "text"}, 1
-		}
-		return value{nil, "", "text"}, 0
-	case "export":
-		for _, a := range cmd.args[1:] {
-			if k, v, ok := strings.Cut(a, "="); ok {
-				os.Setenv(k, v)
-				sh.vars[k] = v
+	if out, code, ok := sh.builtinCmd(cmd, in); ok {
+		if sh.expandErr != "" {
+			if ecode := sh.expansionFailure(); code == 0 {
+				code = ecode
 			}
 		}
-		return value{nil, "", "text"}, 0
-	case "friction":
-		return sh.frictionBuiltin(cmd.args[1:])
-	case "rag":
-		return sh.ragBuiltin(cmd.args[1:])
-	case "pwd":
-		cwd, _ := os.Getwd()
-		return value{nil, cwd + "\n", "text"}, 0
-	case "echo":
-		return value{nil, strings.Join(cmd.args[1:], " ") + "\n", "text"}, 0
-	case "break":
-		sh.breakFlag = true
-		return value{nil, "", "text"}, 0
-	case "return":
-		sh.returnFlag = true
-		if len(cmd.args) > 1 {
-			n, _ := strconv.Atoi(cmd.args[1])
-			return value{nil, "", "text"}, n
-		}
-		return value{nil, "", "text"}, sh.lastExit
-	case "shift":
-		if len(sh.positional) > 0 {
-			sh.positional = sh.positional[1:]
-		}
-		return value{nil, "", "text"}, 0
-	case "local", "declare", "typeset":
-		for _, a := range cmd.args[1:] {
-			if k, v, ok := strings.Cut(a, "="); ok {
-				sh.vars[k] = v
-			}
-		}
-		return value{nil, "", "text"}, 0
-	case "set":
-		for i := 1; i < len(cmd.args); i++ {
-			a := cmd.args[i]
-			switch {
-			case a == "--":
-				sh.positional = cmd.args[i+1:]
-				i = len(cmd.args)
-			case a == "-o" || a == "+o":
-				if i+1 < len(cmd.args) && cmd.args[i+1] == "xtrace" {
-					sh.xtrace = a == "-o"
-				}
-				i++
-			case strings.HasPrefix(a, "-") && strings.Contains(a, "x"):
-				sh.xtrace = true
-			case strings.HasPrefix(a, "+") && strings.Contains(a, "x"):
-				sh.xtrace = false
-			}
-		}
-		return value{nil, "", "text"}, 0
-	case "eval":
-		return value{nil, "", "text"}, sh.runLine(strings.Join(cmd.args[1:], " "))
-	case ".", "source":
-		if len(cmd.args) < 2 {
-			return value{nil, "", "text"}, 1
-		}
-		b, err := os.ReadFile(cmd.args[1])
-		if err != nil {
-			fmt.Fprintln(sh.stderr, "source:", err)
-			return value{nil, "", "text"}, 1
-		}
-		return value{nil, "", "text"}, sh.runLine(string(b))
-	case "test", "[":
-		return value{nil, "", "text"}, testBuiltin(cmd.args[1:])
-	case "true":
-		return value{nil, "", "text"}, 0
-	case "false":
-		return value{nil, "", "text"}, 1
-	case "trap":
-		return sh.trapBuiltin(cmd.args[1:])
-	case "jobs":
-		return sh.jobsBuiltin(cmd.args[1:])
-	case "fg":
-		return sh.fgBuiltin(cmd.args[1:])
-	case "bg":
-		return sh.bgBuiltin(cmd.args[1:])
-	case "wait":
-		return sh.waitBuiltin(cmd.args[1:])
-	case "kill":
-		return sh.killBuiltin(cmd.args[1:])
-	case "exit":
-		sh.exitFlag = true
-		sh.exitCode = sh.lastExit
-		if len(cmd.args) > 1 {
-			if n, err := strconv.Atoi(cmd.args[1]); err == nil {
-				sh.exitCode = n
-			}
-		}
-		return value{nil, "", "text"}, sh.exitCode
-	case "exec":
-		if len(cmd.args) < 2 {
-			return value{nil, "", "text"}, 0
-		}
-		path, err := exec.LookPath(cmd.args[1])
-		if err != nil {
-			fmt.Fprintln(sh.stderr, "exec:", err)
-			return value{nil, "", "text"}, 127
-		}
-		sh.runExitTrap()
-		syscall.Exec(path, cmd.args[1:], os.Environ())
-		return value{nil, "", "text"}, 127
-	case "command":
-		args := cmd.args[1:]
-		if len(args) > 0 && args[0] == "-v" {
-			if len(args) < 2 {
-				return value{nil, "", "text"}, 1
-			}
-			if isBuiltin(args[1]) {
-				return value{nil, args[1] + "\n", "text"}, 0
-			}
-			if path, err := exec.LookPath(args[1]); err == nil {
-				return value{nil, path + "\n", "text"}, 0
-			}
-			return value{nil, "", "text"}, 1
-		}
-		if len(args) == 0 {
-			return value{nil, "", "text"}, 0
-		}
-		sub := *cmd
-		sub.args = args
-		return sh.execCmd(&sub, in)
-	case "type":
-		if len(cmd.args) < 2 {
-			return value{nil, "", "text"}, 1
-		}
-		if isBuiltin(cmd.args[1]) {
-			return value{nil, cmd.args[1] + " is a shell builtin\n", "text"}, 0
-		}
-		if path, err := exec.LookPath(cmd.args[1]); err == nil {
-			return value{nil, cmd.args[1] + " is " + path + "\n", "text"}, 0
-		}
-		fmt.Fprintf(sh.stderr, "type: %s: not found\n", cmd.args[1])
-		return value{nil, "", "text"}, 1
-	case "alias", "unalias", "umask", "hash", "readonly":
-		return value{nil, "", "text"}, 0
-	case "read":
-		return sh.readBuiltin(cmd.args[1:], in)
-	case "count":
-		n := 0
-		if in.objects != nil {
-			n = len(in.objects)
-		} else if strings.TrimSpace(in.text) != "" {
-			n = len(strings.Split(strings.TrimRight(in.text, "\n"), "\n"))
-		}
-		return value{[]map[string]any{{"count": n}}, "", "count"}, 0
-	case "json":
-		if in.objects != nil {
-			b, _ := json.Marshal(in.objects)
-			return value{nil, string(b) + "\n", "text"}, 0
-		}
-		return in, 0
-	case "where":
-		// where key=value
-		if len(cmd.args) < 2 || in.objects == nil {
-			return in, 0
-		}
-		k, v, _ := strings.Cut(cmd.args[1], "=")
-		var objs []map[string]any
-		for _, o := range in.objects {
-			if fmt.Sprintf("%v", o[k]) == v {
-				objs = append(objs, o)
-			}
-		}
-		return value{objs, "", in.kind}, 0
+		return out, code
 	}
+	// autocd: bare directory name cds (interactive only, bash)
+	if sh.interactive && sh.shoptOn("autocd") && len(cmd.args) == 1 {
+		if info, err := os.Stat(cmd.args[0]); err == nil && info.IsDir() {
+			return sh.cdBuiltin(cmd.args)
+		}
+	}
+	return sh.execExternal(cmd, in)
+}
+
+func (sh *shell) callFunction(name string, body node, cmd *command, in value) (value, int) {
+	savedPositional := sh.positional
+	sh.positional = cmd.args[1:]
+	sh.funcDepth++
+	sh.trapDepth++
+	sh.localStack = append(sh.localStack, map[string]*string{})
+	out, code := sh.execAndAfter(body, in)
+	// restore locals
+	frame := sh.localStack[len(sh.localStack)-1]
+	sh.localStack = sh.localStack[:len(sh.localStack)-1]
+	for k, old := range frame {
+		if old == nil {
+			delete(sh.vars, k)
+		} else {
+			sh.vars[k] = *old
+		}
+	}
+	sh.trapDepth--
+	sh.funcDepth--
+	sh.positional = savedPositional
+	if sh.returnFlag {
+		sh.returnFlag = false
+	}
+	if out.objects == nil {
+		out.text = "" // already emitted by inner commands
+	}
+	sh.returnTrap(code, false)
+	sh.lastExit = code
+	return out, code
+}
+
+func (sh *shell) execExternal(cmd *command, in value) (value, int) {
 	c := exec.Command(cmd.args[0], cmd.args[1:]...)
-	env := append(os.Environ(), "CASU_SHELL_SESSION_ID="+sh.sessionID())
+	// environment: inherited + exported shell vars + prefix
+	// assignments + cash session/option reflection
+	envMap := map[string]string{}
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+	for k := range sh.exported {
+		if v, ok := sh.vars[k]; ok {
+			envMap[k] = v
+		}
+	}
+	envMap["CASU_SHELL"] = "1"
+	envMap["CASU_SHELL_SESSION_ID"] = sh.sessionID()
+	envMap["SHELLOPTS"] = sh.shellOptsVar()
+	envMap["BASHOPTS"] = sh.bashOptsVar()
+	envMap["PWD"] = sh.cwdLogical
 	for k, v := range cmd.env {
+		envMap[k] = v
+	}
+	env := make([]string, 0, len(envMap))
+	for k, v := range envMap {
 		env = append(env, k+"="+v)
 	}
 	c.Env = env
@@ -1054,6 +1531,14 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 		}
 	} else if in.text != "" || in.objects != nil {
 		c.Stdin = strings.NewReader(in.render())
+	} else if sh.stdin != nil && !sh.stdinBlocked {
+		// external commands inherit the shell's stdin when it
+		// is not the program source (script/-c data pipes)
+		if sh.stdinBuf != nil {
+			c.Stdin = sh.stdinBuf
+		} else {
+			c.Stdin = sh.stdin
+		}
 	}
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
@@ -1065,6 +1550,12 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 			defer f.Close()
 			c.Stderr = f
 		}
+	} else if target, ok := cmd.redirect["2>>"]; ok {
+		f, _ := os.OpenFile(target, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if f != nil {
+			defer f.Close()
+			c.Stderr = f
+		}
 	} else {
 		c.Stderr = &stderr
 	}
@@ -1072,6 +1563,11 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 	if err == nil {
 		if sh.jobRef != nil {
 			sh.jobRef.setProc(c.Process)
+		}
+		if sh.opts.hashall {
+			if path, lerr := exec.LookPath(cmd.args[0]); lerr == nil {
+				sh.hashTable[cmd.args[0]] = path
+			}
 		}
 		err = c.Wait()
 	}
@@ -1089,16 +1585,25 @@ func (sh *shell) execCmd(cmd *command, in value) (value, int) {
 					code = 1
 				}
 			}
+		} else if errors.Is(err, exec.ErrNotFound) || os.IsNotExist(err) {
+			fmt.Fprintf(sh.stderr, "cash: %s: command not found\n", cmd.args[0])
+			code = 127
+		} else if os.IsPermission(err) {
+			fmt.Fprintf(sh.stderr, "cash: %s: Permission denied\n", cmd.args[0])
+			code = 126
 		} else {
-			fmt.Fprintln(sh.stderr, "casu-shell:", err)
+			fmt.Fprintf(sh.stderr, "cash: %s: %v\n", cmd.args[0], err)
 			code = 127
 		}
 	}
-	_ = strconv.Itoa
-	if v, ok := sh.extEnrich(cmd, stdout.String()); ok {
-		return v, code
+	if !sh.opts.posix {
+		if v, ok := sh.extEnrich(cmd, stdout.String()); ok {
+			return v, code
+		}
+		return enrich(cmd, stdout.String()), code
 	}
-	return enrich(cmd, stdout.String()), code
+	// posix mode: no structured-object enrichment surprises
+	return value{nil, stdout.String(), "text"}, code
 }
 
 // doctorCheck verifies binary/shells/passwd for the installed shell.
@@ -1155,246 +1660,508 @@ func doctorCheck() int {
 }
 
 func main() {
-	if base := filepath.Base(os.Args[0]); shimNames[base] {
-		os.Exit(runShim(base, os.Args[1:]))
+	os.Exit(runShellMain(os.Args, os.Stdin, os.Stdout, os.Stderr))
+}
+
+// runShellMain is the whole invocation surface, testable
+// in-process: argv0 dispatch (shims, login dash, sh posix mode),
+// bash argument parity parsing, rc/profile sourcing, then
+// -c/script/stdin/interactive execution. gate at invocation,
+// never mid-script: classification/orient happen at entry, the
+// script then runs clean.
+func runShellMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	argv0 := "casu-shell"
+	if len(argv) > 0 {
+		argv0 = argv[0]
 	}
-	if len(os.Args) > 2 && os.Args[1] == "shim" && shimNames[os.Args[2]] {
-		os.Exit(runShim(os.Args[2], os.Args[3:]))
+	base := filepath.Base(argv0)
+	if shimNames[base] {
+		return runShim(base, argv[1:])
 	}
-	if len(os.Args) > 2 && os.Args[1] == "surface" {
-		surfaceOnce(os.Args[2])
-		return
+	if len(argv) > 2 && argv[1] == "shim" && shimNames[argv[2]] {
+		return runShim(argv[2], argv[3:])
+	}
+	if len(argv) > 2 && argv[1] == "surface" {
+		surfaceOnce(argv[2])
+		return 0
 	}
 	table, err := loadTable()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "casu-shell: transition table:", err)
-		os.Exit(2)
+		fmt.Fprintln(stderr, "cash: transition table:", err)
+		return 2
 	}
 	st := fetchState()
-	sh := &shell{table: table, doctor: st.Doctor, tx: st.Tx, stdout: os.Stdout, stderr: os.Stderr,
-		vars: map[string]string{}, funcs: map[string]node{}, surfaced: map[string]bool{}}
+	sh := &shell{table: table, doctor: st.Doctor, tx: st.Tx, stdout: stdout, stderr: stderr,
+		vars: map[string]string{}, funcs: map[string]node{}, surfaced: map[string]bool{},
+		stdin: stdin}
 	sh.ensureInit()
+	// argv[0] forms: -cash/-casu-shell/-bash login; sh = posix
+	// mode (spec'd, no sh symlink installed); cash/casu-shell/bash
+	// are shell mode
+	login := strings.HasPrefix(base, "-")
+	name := strings.TrimPrefix(base, "-")
+	sh.zero = name
+	if name == "sh" {
+		sh.opts.posix = true
+	}
+	sh.login = login
+	// inherited SHELLOPTS/BASHOPTS apply before invocation flags
+	sh.importShellOpts()
 	os.Setenv("CASU_SHELL_SESSION_ID", sh.sessionID())
-	// ensure ~/.local/bin on PATH for login use
+	os.Setenv("CASU_SHELL", "1")
 	if home := effectiveHome(); home != "" {
 		localBin := filepath.Join(home, ".local/bin")
 		if !strings.Contains(":"+os.Getenv("PATH")+":", ":"+localBin+":") {
 			os.Setenv("PATH", localBin+":"+os.Getenv("PATH"))
 		}
 	}
-	args := os.Args[1:]
-	login := strings.HasPrefix(filepath.Base(os.Args[0]), "-")
-	interactive := false
-	// flag parsing: -c cmd [name args...], -l/--login, -i, --doctor,
-	// --version; bash-compat flags accepted (-e -u -x -s -o opt) so a
-	// login invocation never dies on an unfamiliar flag.
-	for len(args) > 0 {
-		a := args[0]
-		switch {
-		case a == "--doctor":
-			os.Exit(doctorCheck())
-		case a == "--version" || a == "-V":
-			fmt.Println("casu-shell slice3")
-			os.Exit(0)
-		case a == "-h" || a == "--help":
-			fmt.Println("usage: casu-shell [-l] [-i] [-c command [name args...]] [script args...] | --doctor")
-			os.Exit(0)
-		case a == "-c":
-			if len(args) < 2 {
-				fmt.Fprintln(os.Stderr, "casu-shell: -c requires a command")
-				os.Exit(2)
-			}
-			sh.interactive = interactive
-			if len(args) > 2 {
-				sh.zero = args[2]
-				sh.positional = args[3:]
-			}
-			// -c: no banner; conventions/recording never touch
-			// stdout, stderr only refusals. sole exception: the
-			// orient prompt is injected into the first non-trivial
-			// command's buffered stdout until casu orient runs
-			// (orient.go) — stdout is what agent harnesses surface.
-			sh.orientInject = true
-			// opt-in test flag: launch banner on stdout before
-			// the command runs, empty command included (launch.go)
-			sh.maybeLaunchBanner()
-			os.Exit(sh.finish(sh.runLine(args[1])))
-		case a == "-l" || a == "--login":
-			login = true
-			args = args[1:]
-		case a == "-i":
-			interactive = true
-			args = args[1:]
-		case a == "-s" || a == "-e" || a == "-u" || a == "-x" || a == "--noprofile" || a == "--norc":
-			if a == "-x" {
-				sh.xtrace = true
-			}
-			args = args[1:]
-		case a == "-o":
-			args = args[1:]
-			if len(args) > 0 {
-				args = args[1:]
-			}
-		case a == "--":
-			args = args[1:]
-			goto scriptOrStdin
-		case strings.HasPrefix(a, "-") && len(a) > 1 && !strings.Contains(a, "/"):
-			// combined short flags, e.g. -lc, -ic, -li
-			consumed := true
-			for i := 1; i < len(a); i++ {
-				switch a[i] {
-				case 'l':
-					login = true
-				case 'i':
-					interactive = true
-				case 'x':
-					sh.xtrace = true
-				case 'e', 'u', 's':
-				case 'c':
-					// rest of arg or next arg is the command
-					var cmdStr string
-					var rest []string
-					if i+1 < len(a) {
-						cmdStr = a[i+1:]
-						rest = args[1:]
-					} else if len(args) > 1 {
-						cmdStr = args[1]
-						rest = args[2:]
-					} else {
-						fmt.Fprintln(os.Stderr, "casu-shell: -c requires a command")
-						os.Exit(2)
-					}
-					sh.interactive = interactive
-					if len(rest) > 0 {
-						sh.zero = rest[0]
-						sh.positional = rest[1:]
-					}
-					sh.orientInject = true
-					sh.maybeLaunchBanner()
-					os.Exit(sh.finish(sh.runLine(cmdStr)))
-				default:
-					consumed = false
-				}
-			}
-			if !consumed {
-				fmt.Fprintf(os.Stderr, "casu-shell: unknown option %s\n", a)
-				os.Exit(2)
-			}
-			args = args[1:]
-		default:
-			goto scriptOrStdin
+	inv, err := parseInvocation(sh, argv[1:], login)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		fmt.Fprintln(stderr, "usage: cash [option] ... [-c command [name args...] | script [args...] | -s [args...]]")
+		fmt.Fprintln(stderr, "cash --help for the full parity surface")
+		return 2
+	}
+	switch inv.mode {
+	case "help":
+		fmt.Fprint(stdout, usageText())
+		return 0
+	case "version":
+		fmt.Fprintln(stdout, versionText)
+		return 0
+	case "doctor":
+		return doctorCheck()
+	}
+	sh.login = inv.login
+	if inv.interactive {
+		sh.setInteractive()
+	}
+	// stdin on a tty with no script/-c is interactive
+	if inv.mode == "stdin" && !inv.stdinFlag {
+		if f, ok := stdin.(*os.File); ok && isTTY(f) {
+			sh.setInteractive()
 		}
 	}
-scriptOrStdin:
-	if login || interactive {
-		// source our own rc only, never bash rc/profile (pollution +
-		// bashisms). missing rc is fine.
-		for _, rc := range []string{filepath.Join(effectiveHome(), ".casu-shellrc")} {
-			if b, err := os.ReadFile(rc); err == nil {
-				sh.runLine(string(b))
-				sh.exitFlag = false
-			}
-		}
+	if sh.interactive {
+		sh.shopts["expand_aliases"] = true
 	}
-	// script + piped stdin are non-interactive: orient injection
-	// into stdout applies. interactive keeps stderr (runInteractive).
-	sh.orientInject = true
-	if len(args) >= 1 {
-		b, err := os.ReadFile(args[0])
+	// function import from the environment, unless privileged
+	if !sh.opts.privileged {
+		sh.importFunctions()
+	}
+	// dump-strings: print $"..." literals, never execute, no rc
+	if inv.dump != "" {
+		src, sourceName, code := dumpSource(inv, stdin, stderr)
+		if code >= 0 {
+			return code
+		}
+		fmt.Fprint(stdout, dumpStrings(src, inv.dump, sourceName))
+		return 0
+	}
+	sh.positional = inv.positional
+	switch inv.mode {
+	case "c":
+		if inv.name != "" {
+			sh.zero = inv.name
+		}
+		sh.sourceKind = "c"
+	case "script":
+		sh.zero = inv.script
+		sh.sourceKind = "script"
+	case "stdin":
+		sh.sourceKind = "stdin"
+	}
+	// rc/profile sourcing at invocation: login reads the profile
+	// (~/.casu-shellrc), interactive reads the rc (same file, or
+	// --rcfile instead), --noprofile/--norc skip their half,
+	// posix interactive reads $ENV unless privileged
+	sh.sourceStartupFiles(inv)
+	// orient injection: non-interactive entry only; interactive
+	// gets the stderr prompt in the loop
+	sh.orientInject = !sh.interactive
+	switch inv.mode {
+	case "c":
+		sh.maybeLaunchBanner()
+		return sh.finish(sh.runLine(inv.cmd))
+	case "script":
+		if info, err := os.Stat(inv.script); err == nil && info.IsDir() {
+			fmt.Fprintf(stderr, "cash: %s: Is a directory\n", inv.script)
+			return 126
+		}
+		b, err := os.ReadFile(inv.script)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
+			fmt.Fprintf(stderr, "cash: %s: %s\n", inv.script, errText(err))
+			if os.IsPermission(err) {
+				return 126
+			}
+			return 127
 		}
-		sh.zero = args[0]
-		sh.positional = args[1:]
-		os.Exit(sh.finish(sh.runLine(string(b))))
+		return sh.finish(sh.runLine(string(b)))
+	default: // stdin
+		if sh.interactive {
+			return sh.finish(sh.runInteractive(stdin, stderr))
+		}
+		b, _ := io.ReadAll(stdin)
+		if len(strings.TrimSpace(string(b))) == 0 {
+			// still honor -n/-v shape: nothing to parse/print
+			return sh.finish(0)
+		}
+		return sh.finish(sh.runLine(string(b)))
 	}
-	if interactive || isTTY(os.Stdin) {
-		os.Exit(sh.finish(sh.runInteractive(os.Stdin, os.Stderr)))
+}
+
+// dumpSource resolves the text --dump-strings scans.
+func dumpSource(inv *invocation, stdin io.Reader, stderr io.Writer) (string, string, int) {
+	switch inv.mode {
+	case "c":
+		return inv.cmd, "-c", -1
+	case "script":
+		b, err := os.ReadFile(inv.script)
+		if err != nil {
+			fmt.Fprintf(stderr, "cash: %s: %s\n", inv.script, errText(err))
+			return "", "", 127
+		}
+		return string(b), inv.script, -1
+	default:
+		b, _ := io.ReadAll(stdin)
+		return string(b), "-", -1
 	}
-	// piped stdin: whole program at once (heredocs/multiline intact)
-	b, _ := io.ReadAll(os.Stdin)
-	if len(strings.TrimSpace(string(b))) == 0 {
-		os.Exit(sh.finish(0))
+}
+
+// sourceStartupFiles implements --norc/--noprofile/--rcfile/
+// --init-file and posix $ENV. missing rcfile warns and
+// continues (spec); missing default rc is silent. BASH_ENV is
+// deliberately not sourced: cash is not bash, and the casu
+// BASH_ENV hook exists to route bash into cash, not to run
+// inside it. privileged mode ignores ENV and function import.
+func (sh *shell) sourceStartupFiles(inv *invocation) {
+	savedInject := sh.orientInject
+	sh.orientInject = false
+	defer func() { sh.orientInject = savedInject }()
+	sourced := map[string]bool{}
+	source := func(path string, warnMissing bool) {
+		if path == "" || sourced[path] {
+			return
+		}
+		sourced[path] = true
+		b, err := os.ReadFile(path)
+		if err != nil {
+			if warnMissing {
+				fmt.Fprintf(sh.stderr, "cash: %s: %s\n", path, errText(err))
+			}
+			return
+		}
+		sh.runProgram(string(b), "rc")
+		sh.exitFlag = false
+		sh.returnFlag = false
 	}
-	os.Exit(sh.finish(sh.runLine(string(b))))
+	rcPath := filepath.Join(os.Getenv("HOME"), ".casu-shellrc")
+	if _, err := os.Stat(rcPath); err != nil {
+		// root login: passwd home /root does not persist,
+		// workspace home does (effectiveHome)
+		rcPath = filepath.Join(effectiveHome(), ".casu-shellrc")
+	}
+	if sh.opts.posix && sh.interactive && !inv.rcfileSet {
+		// posix interactive reads $ENV only, never the rc;
+		// privileged ignores ENV too
+		if !sh.opts.privileged {
+			if envFile := os.Getenv("ENV"); envFile != "" {
+				source(expandTildePath(envFile), false)
+			}
+		}
+		if !inv.login {
+			return
+		}
+	}
+	if inv.rcfileSet && sh.interactive && !inv.norc {
+		source(expandTildePath(inv.rcfile), true)
+		if inv.login && !inv.noprofile {
+			source(rcPath, false)
+		}
+		return
+	}
+	wantProfile := inv.login && !inv.noprofile
+	wantRc := sh.interactive && !inv.norc
+	if wantProfile || wantRc {
+		source(rcPath, false)
+	}
+}
+
+func expandTildePath(p string) string {
+	if p == "~" {
+		return os.Getenv("HOME")
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Join(os.Getenv("HOME"), p[2:])
+	}
+	return p
+}
+
+// importFunctions defines functions exported via BASH_FUNC_name%%
+// environment entries (bash function import; skipped under -p).
+func (sh *shell) importFunctions() {
+	sh.ensureInit()
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(k, "BASH_FUNC_") || !strings.HasSuffix(k, "%%") {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(k, "BASH_FUNC_"), "%%")
+		if !validName(name) {
+			continue
+		}
+		body := strings.TrimSpace(v)
+		body = strings.TrimPrefix(body, "()")
+		body = strings.TrimSpace(body)
+		body = strings.TrimPrefix(body, "{")
+		body = strings.TrimSuffix(strings.TrimSpace(body), "}")
+		if prog, err := parseProgramOpts(body, sh); err == nil {
+			sh.funcs[name] = prog
+		}
+	}
 }
 
 func testBuiltin(args []string) int {
+	sh := &shell{}
+	sh.ensureInit()
+	return sh.testBuiltinShell(args)
+}
+
+// testBuiltinShell: test / [ with -a -o ! ( ) grouping, file,
+// string, and integer primaries, -v var, -o option.
+func (sh *shell) testBuiltinShell(args []string) int {
 	for len(args) > 0 && args[len(args)-1] == "]" {
 		args = args[:len(args)-1]
 	}
 	if len(args) == 0 {
 		return 1
 	}
-	if args[0] == "!" {
-		if testBuiltin(args[1:]) == 0 {
-			return 1
+	p := &testParser{sh: sh, args: args}
+	v := p.parseOr()
+	if p.pos != len(args) {
+		// trailing junk: bash errors; be lenient only for ]
+		if !(p.pos == len(args)-1 && args[p.pos] == "]") {
+			return 2
 		}
+	}
+	if v {
 		return 0
 	}
-	if len(args) == 1 {
-		if args[0] != "" {
-			return 0
-		}
-		return 1
-	}
-	if len(args) == 2 {
-		switch args[0] {
-		case "-z":
-			if args[1] == "" {
-				return 0
-			}
-		case "-n":
-			if args[1] != "" {
-				return 0
-			}
-		case "-e", "-f", "-d":
-			info, err := os.Stat(args[1])
-			if err == nil && (args[0] == "-e" || (args[0] == "-f") == !info.IsDir()) {
-				return 0
-			}
-		}
-		return 1
-	}
-	if len(args) == 3 {
-		a, b := args[0], args[2]
-		ai, aerr := strconv.Atoi(a)
-		bi, berr := strconv.Atoi(b)
-		switch args[1] {
-		case "=", "==":
-			if a == b {
-				return 0
-			}
-		case "!=":
-			if a != b {
-				return 0
-			}
-		case "-eq":
-			if aerr == nil && berr == nil && ai == bi {
-				return 0
-			}
-		case "-ne":
-			if ai != bi {
-				return 0
-			}
-		case "-lt":
-			if ai < bi {
-				return 0
-			}
-		case "-le":
-			if ai <= bi {
-				return 0
-			}
-		case "-gt":
-			if ai > bi {
-				return 0
-			}
-		case "-ge":
-			if ai >= bi {
-				return 0
-			}
-		}
-	}
 	return 1
+}
+
+type testParser struct {
+	sh   *shell
+	args []string
+	pos  int
+}
+
+func (p *testParser) peek() string {
+	if p.pos < len(p.args) {
+		return p.args[p.pos]
+	}
+	return ""
+}
+func (p *testParser) parseOr() bool {
+	v := p.parseAnd()
+	for p.peek() == "-o" {
+		p.pos++
+		r := p.parseAnd()
+		v = v || r
+	}
+	return v
+}
+func (p *testParser) parseAnd() bool {
+	v := p.parseUnary()
+	for p.peek() == "-a" {
+		p.pos++
+		r := p.parseUnary()
+		v = v && r
+	}
+	return v
+}
+func (p *testParser) parseUnary() bool {
+	if p.peek() == "!" {
+		p.pos++
+		return !p.parseUnary()
+	}
+	if p.peek() == "(" {
+		p.pos++
+		v := p.parseOr()
+		if p.peek() == ")" {
+			p.pos++
+		}
+		return v
+	}
+	return p.parsePrimary()
+}
+
+func (p *testParser) parsePrimary() bool {
+	rest := p.args[p.pos:]
+	if len(rest) == 0 {
+		return false
+	}
+	// binary primaries: a OP b, when OP is a known operator and
+	// what follows is not another -a/-o continuation ambiguity
+	if len(rest) >= 3 && isTestBinaryOp(rest[1]) {
+		a, op, b := rest[0], rest[1], rest[2]
+		p.pos += 3
+		return testBinary(p.sh, a, op, b)
+	}
+	if len(rest) >= 2 && isTestUnaryOp(rest[0]) {
+		op, a := rest[0], rest[1]
+		p.pos += 2
+		return testUnary(p.sh, op, a)
+	}
+	p.pos++
+	return rest[0] != ""
+}
+
+func isTestBinaryOp(op string) bool {
+	switch op {
+	case "=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le",
+		"-gt", "-ge", "-nt", "-ot", "-ef", "=~":
+		return true
+	}
+	return false
+}
+func isTestUnaryOp(op string) bool {
+	switch op {
+	case "-z", "-n", "-e", "-f", "-d", "-r", "-w", "-x", "-s",
+		"-L", "-h", "-b", "-c", "-p", "-S", "-g", "-u", "-k",
+		"-O", "-G", "-N", "-t", "-v", "-o", "-R":
+		return true
+	}
+	return false
+}
+
+func testUnary(sh *shell, op, a string) bool {
+	switch op {
+	case "-z":
+		return a == ""
+	case "-n":
+		return a != ""
+	case "-v":
+		return sh.varIsset(a)
+	case "-o":
+		if def := optionByName(a); def != nil {
+			return def.get(&sh.opts)
+		}
+		return false
+	case "-t":
+		fd, err := strconv.Atoi(a)
+		if err != nil {
+			return false
+		}
+		var f *os.File
+		switch fd {
+		case 0:
+			f = os.Stdin
+		case 1:
+			f = os.Stdout
+		case 2:
+			f = os.Stderr
+		default:
+			return false
+		}
+		return isTTY(f)
+	}
+	info, err := os.Stat(a)
+	if op == "-L" || op == "-h" {
+		linfo, lerr := os.Lstat(a)
+		return lerr == nil && linfo.Mode()&os.ModeSymlink != 0
+	}
+	if err != nil {
+		return false
+	}
+	switch op {
+	case "-e":
+		return true
+	case "-f":
+		return info.Mode().IsRegular()
+	case "-d":
+		return info.IsDir()
+	case "-s":
+		return info.Size() > 0
+	case "-r":
+		return info.Mode()&0o444 != 0
+	case "-w":
+		return info.Mode()&0o222 != 0
+	case "-x":
+		return info.Mode()&0o111 != 0
+	case "-b":
+		return info.Mode()&os.ModeDevice != 0 && info.Mode()&os.ModeCharDevice == 0
+	case "-c":
+		return info.Mode()&os.ModeCharDevice != 0
+	case "-p":
+		return info.Mode()&os.ModeNamedPipe != 0
+	case "-S":
+		return info.Mode()&os.ModeSocket != 0
+	case "-g":
+		return info.Mode()&os.ModeSetgid != 0
+	case "-u":
+		return info.Mode()&os.ModeSetuid != 0
+	case "-k":
+		return info.Mode()&os.ModeSticky != 0
+	case "-O":
+		return true // owned by euid check approximated: stat succeeded as us
+	case "-G":
+		return true
+	case "-N":
+		return info.ModTime().After(info.ModTime())
+	}
+	return false
+}
+
+func testBinary(sh *shell, a, op, b string) bool {
+	switch op {
+	case "=", "==":
+		// in [ ], = is literal; pattern matching is [[ ]] only
+		return a == b
+	case "!=":
+		return a != b
+	case "<":
+		return a < b
+	case ">":
+		return a > b
+	case "=~":
+		matched, err := regexp.MatchString(b, a)
+		return err == nil && matched
+	case "-nt", "-ot", "-ef":
+		ia, ea := os.Stat(a)
+		ib, eb := os.Stat(b)
+		if op == "-ef" {
+			return ea == nil && eb == nil && os.SameFile(ia, ib)
+		}
+		if ea != nil {
+			return false
+		}
+		if eb != nil {
+			return op == "-nt"
+		}
+		if op == "-nt" {
+			return ia.ModTime().After(ib.ModTime())
+		}
+		return ia.ModTime().Before(ib.ModTime())
+	}
+	ai, aerr := strconv.Atoi(a)
+	bi, berr := strconv.Atoi(b)
+	if aerr != nil || berr != nil {
+		return false
+	}
+	switch op {
+	case "-eq":
+		return ai == bi
+	case "-ne":
+		return ai != bi
+	case "-lt":
+		return ai < bi
+	case "-le":
+		return ai <= bi
+	case "-gt":
+		return ai > bi
+	case "-ge":
+		return ai >= bi
+	}
+	return false
 }
