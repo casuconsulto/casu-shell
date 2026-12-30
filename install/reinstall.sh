@@ -146,6 +146,25 @@ for rc in "${HOME:-/home/hatch}/.bashrc" "${HOME:-/home/hatch}/.profile"; do
 done
 echo "reinstall: BASH_ENV hook at $bash_env_dir/bash-env.sh (runtime must export BASH_ENV for exec-tool shells)"
 
+# --- ~/.casu-shellrc: alias bash=cash (phase 4) ---
+# created only if absent, never overwritten if present (rollback:
+# remove the alias line; the alias builtin stays). expand_aliases
+# first so the alias also expands in login -c, not only interactive.
+if [ -d /home/hatch ]; then rc_home=/home/hatch; else rc_home=${HOME:-/home/hatch}; fi
+rc_file=${CASU_SHELL_RC:-$rc_home/.casu-shellrc}
+if [ -e "$rc_file" ]; then
+  echo "reinstall: $rc_file exists, left untouched"
+else
+  cat > "$rc_file" <<'EOF'
+# casu-shell rc (cash): sourced by login/interactive cash only.
+# bash inside cash routes to cash with full argument parity;
+# command bash, \bash, and /bin/bash bypass, as in bash.
+shopt -s expand_aliases
+alias bash=cash
+EOF
+  echo "reinstall: created $rc_file (alias bash=cash)"
+fi
+
 # --- verify ---
 if [ "$no_chsh" = "1" ]; then
   CASU_SHELL_BIN=$bin "$bin" -c 'echo casu-shell-ok'

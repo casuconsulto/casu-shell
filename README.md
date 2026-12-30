@@ -46,7 +46,7 @@ context; `friction list [--limit n]|count|review` reads it back
 `CASU_SHELL_DOGFOOD`. casu side: `casu friction list|count|review`,
 counts + weekly review-due in doctor/dashboard.
 
-## cash phases 1-3 (bash argument parity + cash binary, docs/cash.md)
+## cash phases 1-4 (bash argument parity + cash binary + bash alias, docs/cash.md)
 
 binary is `cash` (`~/.local/bin/cash`, login shell); `casu-shell`
 is a symlink to the same binary and both names work indefinitely
@@ -58,6 +58,16 @@ check casu orient` (until casu orient runs in the session;
 are backstop drift-healers taught the cash path, not the entry
 mechanism. rollback is one chsh to `/bin/bash` (kept in
 `/etc/shells` throughout).
+
+phase 4: real `alias`/`unalias` (parse-time expansion, trailing-
+space rule, `expand_aliases` shopt gating non-interactive,
+on by default interactive). install creates `~/.casu-shellrc`
+if absent, never overwrites it, containing `shopt -s
+expand_aliases` + `alias bash=cash` — so `bash -c ...`,
+`bash -euo pipefail -c ...`, and `bash script.sh` inside
+login/interactive cash run cash with full parity and gating;
+`command bash`, `\bash`, `/bin/bash` bypass as in bash.
+rollback: remove the alias line.
 one shared options struct drives invocation flags, `set`, `$-`,
 `SHELLOPTS`/`BASHOPTS` (imported from the environment, exported
 to children, readonly). three dispositions only: implement,

@@ -92,3 +92,58 @@ func TestCashInteractiveBanner(t *testing.T) {
 		t.Fatalf("banner after orient run: %q", prompt.String())
 	}
 }
+
+// phase 4: real alias/unalias + expand_aliases gating. alias
+// defined on an earlier line expands; same-line definition does
+// not (bash parse-time rule); expand_aliases off in
+// non-interactive means no expansion; trailing-space rule.
+func TestCashAliasReal(t *testing.T) {
+	cashEnv(t)
+	runCashCases(t, []cashCase{
+		{name: "alias-expand", args: []string{"-c", "shopt -s expand_aliases\nalias ll='echo aliased'\nll"}, code: 0, out: "aliased\n", outExact: true},
+		{name: "alias-list", args: []string{"-c", "alias ll='echo x'\nalias"}, code: 0, out: "alias ll='echo x'\n", outExact: true},
+		{name: "alias-query", args: []string{"-c", "alias ll='echo x'\nalias ll"}, code: 0, out: "alias ll='echo x'\n", outExact: true},
+		{name: "alias-query-missing", args: []string{"-c", "alias nope; echo code:$?"}, code: 0, out: "code:1\n", outExact: true, errHas: "not found"},
+		{name: "unalias", args: []string{"-c", "shopt -s expand_aliases\nalias ll='echo aliased'\nunalias ll\nll; echo code:$?"}, code: 0, out: "code:127\n", outExact: true},
+		{name: "unalias-all", args: []string{"-c", "alias a='echo a'\nalias b='echo b'\nunalias -a\nalias; echo done"}, code: 0, out: "done\n", outExact: true},
+		{name: "expand-aliases-off", args: []string{"-c", "alias ll='echo aliased'\nll; echo code:$?"}, code: 0, out: "code:127\n", outExact: true},
+		{name: "expand-aliases-toggle-off", args: []string{"-c", "shopt -s expand_aliases\nalias ll='echo aliased'\nshopt -u expand_aliases\nll; echo code:$?"}, code: 0, out: "code:127\n", outExact: true},
+		{name: "alias-trailing-space", args: []string{"-c", "shopt -s expand_aliases\nalias e='echo '\nalias hi='hello'\ne hi"}, code: 0, out: "hello\n", outExact: true},
+		{name: "alias-chain", args: []string{"-c", "shopt -s expand_aliases\nalias a=b\nalias b='echo chained'\na"}, code: 0, out: "chained\n", outExact: true},
+		{name: "alias-self-no-loop", args: []string{"-c", "shopt -s expand_aliases\nalias echo='echo self'\necho hi"}, code: 0, out: "self hi\n", outExact: true},
+	})
+	// interactive: expand_aliases on by default
+	code, out, errb := runCash(t, []string{"-i"}, "alias ll='echo interactive-alias'\nll\nexit\n")
+	if code != 0 || !strings.Contains(out, "interactive-alias\n") {
+		t.Fatalf("interactive alias code=%d stdout=%q stderr=%q", code, out, errb)
+	}
+}
+
+// phase 4: ~/.casu-shellrc alias bash=cash routes bash inside
+// cash to cash (fake cash on the prepended ~/.local/bin proves
+// routing; real-binary semantics verified post-install).
+// login -c works because rc sets expand_aliases first.
+func TestCashBashAliasRouting(t *testing.T) {
+	dir := cashEnv(t)
+	os.MkdirAll(filepath.Join(dir, ".local/bin"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".local/bin/cash"),
+		[]byte("#!/bin/sh\necho \"fake-cash:$*\"\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".casu-shellrc"),
+		[]byte("shopt -s expand_aliases\nalias bash=cash\n"), 0o644)
+	// installed cash is found via ~/.local/bin prepended to PATH;
+	// point PATH at the fake install dir for the test
+	t.Setenv("PATH", filepath.Join(dir, ".local/bin")+":"+os.Getenv("PATH"))
+	code, out, errb := runCash(t, []string{"-l", "-c", "bash -euo pipefail -c 'echo inner'"}, "")
+	if code != 0 || out != "fake-cash:-euo pipefail -c echo inner\n" {
+		t.Fatalf("login bash alias code=%d stdout=%q stderr=%q", code, out, errb)
+	}
+	code, out, errb = runCash(t, []string{"-i"}, "bash script.sh arg1\nexit\n")
+	if code != 0 || !strings.Contains(out, "fake-cash:script.sh arg1\n") {
+		t.Fatalf("interactive bash alias code=%d stdout=%q stderr=%q", code, out, errb)
+	}
+	// command bash bypasses the alias, as in bash
+	code, out, _ = runCash(t, []string{"-l", "-c", "command bash -c 'echo real-bash'"}, "")
+	if code != 0 || out != "real-bash\n" {
+		t.Fatalf("command bash bypass code=%d stdout=%q", code, out)
+	}
+}

@@ -35,6 +35,11 @@ check shells-entry-casu-shell $? "$alias_bin in /etc/shells"
 [ -x /bin/bash ] && grep -qx /bin/bash /etc/shells 2>/dev/null
 check rollback-shell $? "/bin/bash present and in /etc/shells"
 
+if [ -d /home/hatch ]; then rc_home=/home/hatch; else rc_home=$HOME; fi
+rc_file=${CASU_SHELL_RC:-$rc_home/.casu-shellrc}
+[ -f "$rc_file" ] && grep -qx 'alias bash=cash' "$rc_file" 2>/dev/null
+check alias-bash-cash $? "$rc_file contains alias bash=cash"
+
 login_shell=$(awk -F: -v u="$target_user" '$1==u{print $7}' /etc/passwd)
 [ "$login_shell" = "$bin" ]; check passwd-login-shell $? "$target_user shell=$login_shell"
 
