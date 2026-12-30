@@ -90,7 +90,7 @@ on fail-fast must get fail-fast.
 | flags after script file | bash: they are positional params, not options. implement exactly that |
 | `cash -` | bash: end of options, read stdin, remaining args positional. implement |
 | argv[0] leading `-` | implement (exists: login) |
-| argv[0] = `sh` | bash enters posix mode. cash: posix mode flag set (see --posix), shell mode otherwise. only if a `sh` symlink is ever installed; spec the behavior now, install decision separate |
+| argv[0] = `sh` | no `sh` symlink installed (oz, dec 29: scripts running as regular sh is fine; cash doesn't need to intercept everything). behavior if ever invoked as sh: posix mode flag set, shell mode otherwise. spec'd, not installed |
 
 ### long options
 
@@ -103,7 +103,7 @@ on fail-fast must get fail-fast.
 | `--norc` | implement: skip `~/.casu-shellrc` in interactive mode. today accepted, ignored — fix |
 | `--rcfile file`, `--init-file file` | implement: source file instead of `~/.casu-shellrc` in interactive mode. missing file: bash warns and continues; match that |
 | `--posix` | implement as mode flag: strict posix behaviors cash already mostly has (no structured-object rendering surprises in pipelines, `set -o posix` reflects it). exact behavioral deltas enumerated in build; flag must at minimum be queryable via `set -o` and `$-` |
-| `--restricted` | implement: no cd, no PATH/ENV/SHELL reassignment, no output redirection, no command names containing `/`, no exec. bash restricted mode is a real security surface; partial implementation is worse than refuse — if full set can't land in its phase, refuse loudly until it can |
+| `--restricted` | refuse loudly for now (oz, dec 29: only intended users are agents; "loud refuse for now is fine"). exit 2 naming it. partial restricted mode is worse than none — implement full set only if a real consumer appears |
 | `--verbose` | implement: same as `-v` |
 | `--noediting` | no-op: cash line editing is basic scanner only; nothing to disable. documented |
 | `--debug` | no-op with reason: bash internal debug build flag; cash has no equivalent build. accepted so scripts probing it don't die |
@@ -136,7 +136,7 @@ bash errors; cash errors identically (stderr, exit 2 at invocation).
 | `-u` | nounset | **implement, priority**: unset variable expansion is an error, non-interactive shell exits. `${var:-}` forms exempt, as bash |
 | `-v` | verbose | implement: print input lines as read, to stderr |
 | `-x` | xtrace | implement (exists; verify PS4 handling, default `+ `) |
-| `-B` | braceexpand | implement if brace expansion exists in parser; if not, refuse at invocation rather than silently not expanding. build phase decides with parser audit |
+| `-B` | braceexpand | implement (oz, dec 29: "bash expansions and globs I definitely want to port over"). brace expansion `{a,b}`, `{1..10}` ported into parser; `-B`/`+B` toggle it as bash |
 | `-C` | noclobber | implement: `>` refuses to overwrite existing file, `>|` overrides |
 | `-E` | errtrace | implement: ERR trap inherited by functions/subshells |
 | `-H` | histexpand | no-op: no `!` history expansion in cash; accepting and not expanding matches non-interactive bash, where it's off by default. interactive difference documented |
@@ -152,7 +152,7 @@ bash errors; cash errors identically (stderr, exit 2 at invocation).
 | `-O shopt_option`, `+O` | — | parse all shopt names bash 5.2 lists; implement the ones with execution semantics cash can honor (expand_aliases — see section 4; nullglob, failglob, dotglob, globstar, nocaseglob, extglob if parser supports; inherit_errexit; lastpipe; execfail), no-op documented for cosmetic/completion ones, refuse unknown names like bash. `shopt` builtin lists and sets them |
 | `-i` | — | implement (exists: force interactive) |
 | `-l` | — | implement (exists: login) |
-| `-r` | — | implement: same as `--restricted` |
+| `-r` | — | refuse loudly: same as `--restricted` |
 | `-D` | — | see dump-strings above |
 | `-c`, `-s` | — | invocation only, above |
 
@@ -222,6 +222,17 @@ every major shell's rc/profile in home consists of a guard and
 - `command bash`, `\bash`, and absolute `/bin/bash` bypass the alias,
   as in bash. named, not fought.
 
+## 4b. gate at invocation, never mid-script
+
+cash speaks before and after, never during (oz, dec 29). when an
+agent runs `bash script.sh` or `bash -c ...`, cash classifies that
+invocation, orients, checks transitions, then lets the script run
+clean to completion: no prompts injected mid-script, no banner in
+its stdout, no vetoes on line 47. a script is one unit of intent;
+interrupting inside it breaks the impersonation and the script.
+classification/gating/recording apply at the command line where the
+script is run. this generalizes the section 6 pipeline rule.
+
 ## 5. known bypasses, named honestly
 
 - runtime spawning `/bin/bash -c` by absolute path: nothing in home
@@ -232,8 +243,9 @@ every major shell's rc/profile in home consists of a guard and
   bypass shims. accepted; the gate is routing, not a sandbox.
 - scripts with `#!/bin/bash` shebangs execute real bash. accepted.
 - closing the absolute-spawn bypass needs runtime cooperation
-  (BASH_ENV set, or shell configurable). that ask belongs to muse
-  feedback, not this spec; spec records it as the remaining gap.
+  (BASH_ENV set, or shell configurable). oz approved drafting that
+  muse feedback ask dec 29; draft kept unsent pending his approval
+  of wording. spec records it as the remaining gap.
 
 ## 6. orient injection and pipelines
 
@@ -259,8 +271,9 @@ each phase verifiable alone, rollback named per phase. language: go
    rollback: revert commit; flags return to accepted-ignored (known
    bad, but prior state).
 2. **remaining flag parity.** rest of section 2 table incl. shopt
-   surface, restricted mode or its loud refusal, dump-strings,
-   pretty-print refusal. parity test per row. rollback: revert.
+   surface, brace expansion + glob porting, restricted mode loud
+   refusal, dump-strings, pretty-print refusal. parity test per
+   row. rollback: revert.
 3. **cash binary name.** install both names, login shell + shims
    repoint, doctor/rollback updated, retention hook taught the new
    path. verify fresh login shell is cash, banner says check
@@ -279,9 +292,8 @@ each phase verifiable alone, rollback named per phase. language: go
 
 ## open questions
 
-- brace expansion in parser: implement `-B` or refuse? phase 2 audit
-  decides; spec disposition follows the audit, not preference.
-- restricted mode full set in phase 2, or refuse until later phase?
-- `sh` symlink install: posix-mode entry point wanted, or spec-only?
-- muse feedback ask for BASH_ENV / configurable shell: file it, and
-  in whose words?
+all four resolved by oz dec 29, 2026 seq: brace expansion + globs
+implement; restricted mode loud refuse for now; no `sh` symlink,
+scripts run as regular sh; muse feedback ask approved as draft,
+filed only on oz's approval of wording. remaining unknowns are
+empirical: rc redirect surviving a real vm replacement.

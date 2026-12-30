@@ -27,6 +27,22 @@ dispositions (implement / documented no-op / loud refuse) for parity
 flags; orient pipeline fix folded in; phase order. open questions in
 the spec body are genuinely open, not oz decisions.
 
+seq decisions, oz dec 29, 2026 later that evening, his words:
+
+- brace expansion + globs implement: "bash expansions and globs I
+  definitely want to port over"
+- restricted mode loud refuse: only intended users are agents,
+  "loud refuse for now is fine"
+- no `sh` symlink: "it doesn't need to run casu shell for
+  everything in the script, letting it run regular script should
+  be fine"
+- gate at invocation, never mid-script: "it should be able to run
+  scripts and it shouldn't prompt in the middle of a script
+  running... that should occur before, at the command line when
+  the script is ran"
+- muse feedback ask (BASH_ENV / configurable shell) approved as
+  draft; filing waits on oz approving wording
+
 verified during spec writing, not assumed: alias builtin is a stub
 no-op; `-e`/`-u`/`-o` accepted and silently ignored, only xtrace
 real; BASH_ENV empty in agent shells; no `.casu-shellrc` exists yet;
