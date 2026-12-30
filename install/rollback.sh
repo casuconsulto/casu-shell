@@ -1,7 +1,9 @@
 #!/bin/sh
-# casu-shell rollback: restore /bin/bash as login shell.
-# binary and /etc/shells entry are kept, so reinstall.sh re-applies
-# cleanly. refuses to run if /bin/bash is missing (lockout guard).
+# casu-shell rollback: restore /bin/bash as login shell (one chsh;
+# /bin/bash is kept in /etc/shells throughout for exactly this).
+# cash/casu-shell binaries, shims, and /etc/shells entries are kept
+# (harmless left), so reinstall.sh re-applies cleanly. refuses to
+# run if /bin/bash is missing (lockout guard).
 #
 # overrides: CASU_SHELL_USER. flags: --dry-run.
 set -eu

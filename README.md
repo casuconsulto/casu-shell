@@ -28,9 +28,9 @@ heredoc (`<<`, `<<-` tab-strip, quoted delimiter = literal, unquoted = `$VAR`/`$
 `-c` contract: zero output pollution — no prompt/banner/recording noise on stdout, stderr only refusals/errors (conventions surfacing is interactive-only). missing transition table falls back to an embedded copy so a login shell never fails to start; root login (passwd home `/root`, workspace `/home/hatch`) resolves casu state/table/log via `/home/hatch`. login/interactive sources `~/.casu-shellrc` only, never bash rc/profile.
 
 ```sh
-install/reinstall.sh   # idempotent: static build -> ~/.local/bin/casu-shell, /etc/shells, chsh (bootstraps go if missing)
-install/doctor.sh      # binary/shells/passwd + -c cleanliness + refusal checks (also: casu-shell --doctor)
-install/rollback.sh    # restore /bin/bash login shell (binary + shells entry kept)
+install/reinstall.sh   # idempotent: static build -> ~/.local/bin/cash (casu-shell symlink, same binary), shims -> cash, /etc/shells (cash + casu-shell + /bin/bash), chsh to cash (bootstraps go if missing)
+install/doctor.sh      # cash/casu-shell names, shells/passwd, version/help, shims, -c cleanliness + refusal checks (also: cash --doctor)
+install/rollback.sh    # restore /bin/bash login shell, one chsh (binaries/shims/shells entries kept, harmless)
 ```
 
 orient prompt: receipt scope is the shell session / agent instance, not the day — repeats each new session until `casu orient` runs in that session (receipt on run, never on show; trivial commands neither trigger nor consume). session id: `CASU_SHELL_SESSION_ID` (exported to children), else `JARVIS_SESSION_ID` (runtime per-agent-instance; subagents fresh each), else generated per shell process. receipt `~/.cache/casu-shell/orient-sessions/<sha256(session id)>`; `casu orient` writes it directly too, so the bash/shim path orients the same session. interactive = stderr before first non-trivial command; non-interactive = injected into first non-trivial command's buffered stdout (json gets an `orient_prompt` envelope field). `CASU_SHELL_ORIENT=0` dismisses. test flag `CASU_SHELL_LAUNCH_STDOUT=1`: launch banner on stdout at session start (interactive + `-c`, empty command included), suppressing the duplicate orient prompt that session; default off.
@@ -46,9 +46,18 @@ context; `friction list [--limit n]|count|review` reads it back
 `CASU_SHELL_DOGFOOD`. casu side: `casu friction list|count|review`,
 counts + weekly review-due in doctor/dashboard.
 
-## cash phases 1-2 (bash argument parity, docs/cash.md)
+## cash phases 1-3 (bash argument parity + cash binary, docs/cash.md)
 
-binary name `cash` is phase 3; the argument surface is here now.
+binary is `cash` (`~/.local/bin/cash`, login shell); `casu-shell`
+is a symlink to the same binary and both names work indefinitely
+(`-cash`/`-casu-shell` argv0 = login). shims git/ssh/rm/scp/rsync
+point at cash. `--version`/`--help` say cash. fresh interactive/
+login session banner on stderr: `casu-shell is the login shell;
+check casu orient` (until casu orient runs in the session;
+`CASU_SHELL_ORIENT=0` dismisses). retention hook + ensure script
+are backstop drift-healers taught the cash path, not the entry
+mechanism. rollback is one chsh to `/bin/bash` (kept in
+`/etc/shells` throughout).
 one shared options struct drives invocation flags, `set`, `$-`,
 `SHELLOPTS`/`BASHOPTS` (imported from the environment, exported
 to children, readonly). three dispositions only: implement,

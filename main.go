@@ -1606,12 +1606,18 @@ func (sh *shell) execExternal(cmd *command, in value) (value, int) {
 	return value{nil, stdout.String(), "text"}, code
 }
 
-// doctorCheck verifies binary/shells/passwd for the installed shell.
+// doctorCheck verifies cash binary + casu-shell symlink (same
+// binary, both names indefinitely), shells/passwd (login = cash,
+// /bin/bash kept for one-chsh rollback), and -c cleanliness.
 func doctorCheck() int {
 	exe, _ := os.Executable()
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
+	// canonical name is cash beside the resolved binary, whichever
+	// name (cash/casu-shell/shim) invoked --doctor
+	cashPath := filepath.Join(filepath.Dir(exe), "cash")
+	aliasPath := filepath.Join(filepath.Dir(exe), "casu-shell")
 	user := os.Getenv("CASU_SHELL_USER")
 	if user == "" {
 		user = "root"
@@ -1625,20 +1631,28 @@ func doctorCheck() int {
 		}
 		fmt.Printf("%s %s %s\n", status, name, detail)
 	}
-	info, err := os.Stat(exe)
-	check("binary", err == nil && info.Mode()&0o111 != 0, exe)
+	info, err := os.Stat(cashPath)
+	check("binary", err == nil && info.Mode()&0o111 != 0, cashPath)
+	aliasInfo, aliasErr := os.Stat(aliasPath)
+	check("casu-shell-symlink", aliasErr == nil && err == nil &&
+		os.SameFile(info, aliasInfo), aliasPath+" -> "+cashPath+" (same binary)")
 	shells, _ := os.ReadFile("/etc/shells")
 	inShells := false
+	aliasInShells := false
 	bashInShells := false
 	for _, line := range strings.Split(string(shells), "\n") {
-		if strings.TrimSpace(line) == exe {
+		if strings.TrimSpace(line) == cashPath {
 			inShells = true
+		}
+		if strings.TrimSpace(line) == aliasPath {
+			aliasInShells = true
 		}
 		if strings.TrimSpace(line) == "/bin/bash" {
 			bashInShells = true
 		}
 	}
-	check("shells-entry", inShells, exe+" in /etc/shells")
+	check("shells-entry", inShells, cashPath+" in /etc/shells")
+	check("shells-entry-casu-shell", aliasInShells, aliasPath+" in /etc/shells")
 	_, bashErr := os.Stat("/bin/bash")
 	check("rollback-shell", bashErr == nil && bashInShells, "/bin/bash present and in /etc/shells")
 	passwd, _ := os.ReadFile("/etc/passwd")
@@ -1649,9 +1663,12 @@ func doctorCheck() int {
 			loginShell = fields[6]
 		}
 	}
-	check("passwd-login-shell", loginShell == exe, user+" shell="+loginShell)
+	check("passwd-login-shell", loginShell == cashPath, user+" shell="+loginShell)
+	ver, verErr := exec.Command(cashPath, "--version").Output()
+	check("version-cash", verErr == nil && strings.HasPrefix(string(ver), "cash"),
+		fmt.Sprintf("--version=%q", strings.TrimSpace(string(ver))))
 	// smoke: -c stdout must be exactly the command output
-	out, err := exec.Command(exe, "-c", "echo casu-shell-ok").Output()
+	out, err := exec.Command(cashPath, "-c", "echo casu-shell-ok").Output()
 	check("smoke-c", err == nil && string(out) == "casu-shell-ok\n", fmt.Sprintf("stdout=%q", string(out)))
 	if fail > 0 {
 		return 1

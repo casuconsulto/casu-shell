@@ -770,7 +770,7 @@ dismisses). gate at invocation, never mid-script.
 `
 }
 
-const versionText = "cash (casu-shell) slice3, bash-argument-parity phases 1-2"
+const versionText = "cash (casu-shell) slice3"
 
 // parseInvocation consumes bash-shaped arguments, applying shell
 // options to sh as it goes. argv0Login: argv[0] had a leading -.

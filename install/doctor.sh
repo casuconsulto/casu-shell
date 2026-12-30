@@ -1,16 +1,18 @@
 #!/bin/sh
-# casu-shell doctor: verify binary, /etc/shells, passwd login shell,
+# casu-shell doctor: verify cash binary + casu-shell symlink (same
+# binary, both names), /etc/shells, passwd login shell = cash,
 # -c stdout cleanliness, and refusal surface. exit 1 on any FAIL.
-# overrides: CASU_SHELL_BIN, CASU_SHELL_USER.
+# overrides: CASU_SHELL_BIN (the cash path), CASU_SHELL_USER.
 set -u
 
 if [ -n "${CASU_SHELL_BIN:-}" ]; then
   bin=$CASU_SHELL_BIN
 elif [ -d /home/hatch ]; then
-  bin=/home/hatch/.local/bin/casu-shell
+  bin=/home/hatch/.local/bin/cash
 else
-  bin=$HOME/.local/bin/casu-shell
+  bin=$HOME/.local/bin/cash
 fi
+alias_bin=$(dirname -- "$bin")/casu-shell
 target_user=${CASU_SHELL_USER:-root}
 
 fail=0
@@ -25,7 +27,11 @@ check() {
 }
 
 [ -x "$bin" ]; check binary $? "$bin executable"
+[ -x "$alias_bin" ] && [ "$alias_bin" -ef "$bin" ]
+check casu-shell-symlink $? "$alias_bin -> $bin (same binary)"
 grep -qx "$bin" /etc/shells 2>/dev/null; check shells-entry $? "$bin in /etc/shells"
+grep -qx "$alias_bin" /etc/shells 2>/dev/null
+check shells-entry-casu-shell $? "$alias_bin in /etc/shells"
 [ -x /bin/bash ] && grep -qx /bin/bash /etc/shells 2>/dev/null
 check rollback-shell $? "/bin/bash present and in /etc/shells"
 
@@ -33,6 +39,21 @@ login_shell=$(awk -F: -v u="$target_user" '$1==u{print $7}' /etc/passwd)
 [ "$login_shell" = "$bin" ]; check passwd-login-shell $? "$target_user shell=$login_shell"
 
 if [ -x "$bin" ]; then
+  out=$("$bin" --version 2>/dev/null)
+  case "$out" in cash*) ok=0 ;; *) ok=1 ;; esac
+  check version-cash $ok "--version=[$out]"
+  out=$("$alias_bin" --version 2>/dev/null)
+  case "$out" in cash*) ok=0 ;; *) ok=1 ;; esac
+  check version-casu-shell $ok "casu-shell --version=[$out]"
+  out=$("$bin" --help 2>/dev/null | head -1)
+  case "$out" in *cash*) ok=0 ;; *) ok=1 ;; esac
+  check help-cash $ok "--help first line=[$out]"
+  for shim in git ssh rm scp rsync; do
+    shim_path=$(dirname -- "$bin")/$shim
+    [ "$shim_path" -ef "$bin" ] || break
+  done
+  [ "$shim_path" -ef "$bin" ]
+  check shims-cash $? "git/ssh/rm/scp/rsync -> cash"
   out=$("$bin" -c 'echo casu-shell-ok' 2>/tmp/casu-shell-doctor-err.$$)
   code=$?
   err=$(cat /tmp/casu-shell-doctor-err.$$); rm -f /tmp/casu-shell-doctor-err.$$

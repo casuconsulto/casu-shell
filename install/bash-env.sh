@@ -9,7 +9,9 @@ case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) PATH="$HOME/.local/bin:$PATH"; export PATH ;;
 esac
-if [ -z "${CASU_SHELL_BASH_ENV:-}" ] && [ -x "$HOME/.local/bin/casu-shell" ]; then
+_casu_bin="$HOME/.local/bin/cash"
+[ -x "$_casu_bin" ] || _casu_bin="$HOME/.local/bin/casu-shell"
+if [ -z "${CASU_SHELL_BASH_ENV:-}" ] && [ -x "$_casu_bin" ]; then
   CASU_SHELL_BASH_ENV=1; export CASU_SHELL_BASH_ENV
   declare -A _casu_surfaced=()
   _casu_debug_trap() {
@@ -22,7 +24,7 @@ if [ -z "${CASU_SHELL_BASH_ENV:-}" ] && [ -x "$HOME/.local/bin/casu-shell" ]; th
     esac
     if [ -n "$class" ] && [ -z "${_casu_surfaced[$class]:-}" ]; then
       _casu_surfaced[$class]=1
-      "$HOME/.local/bin/casu-shell" surface "$class" 2>/dev/null || true
+      "$_casu_bin" surface "$class" 2>/dev/null || true
     fi
   }
   trap '_casu_debug_trap' DEBUG

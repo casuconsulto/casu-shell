@@ -1202,6 +1202,7 @@ func (sh *shell) runInteractive(in io.Reader, promptOut io.Writer) int {
 	sh.setInteractive()
 	sh.ensureInit()
 	sh.maybeLaunchBanner()
+	sh.maybeInteractiveBanner(promptOut)
 	sh.installSignalDispatch(syscall.SIGINT)
 	if sh.stdin == nil {
 		sh.stdin = in

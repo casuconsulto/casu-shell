@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,7 +194,26 @@ func (sh *shell) recordOrientPrompt(mode string) {
 		"binding": "global.orient-inject", "hook": "exec.pre",
 		"condition": "orient.not-received", "action": "inject-stdout",
 		"session": sh.sessionID(),
-		"doctor": sh.doctor, "tx": sh.tx})
+		"doctor":  sh.doctor, "tx": sh.tx})
+}
+
+// interactiveBanner: a fresh interactive/login cash session says
+// check casu orient at startup (oz dec 29: any new shell should
+// say it), stderr only so stdout stays clean, once per session
+// until casu orient runs in it. showing writes no receipt; the
+// banner is the orient prompt for this session, so the
+// before-first-command prompt does not duplicate it.
+const interactiveBanner = "casu-shell is the login shell; check casu orient\n"
+
+func (sh *shell) maybeInteractiveBanner(w io.Writer) bool {
+	if sh.orientShown || os.Getenv("CASU_SHELL_ORIENT") == "0" ||
+		sh.orientReceipt() {
+		return false
+	}
+	sh.orientShown = true
+	fmt.Fprint(w, interactiveBanner)
+	sh.recordOrientPrompt("interactive-banner")
+	return true
 }
 
 // maybeOrientPrompt prints the prompt to stderr if due before line

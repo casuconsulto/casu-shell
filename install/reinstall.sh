@@ -1,10 +1,12 @@
 #!/bin/sh
 # casu-shell canonical reinstall: idempotent, vm-replacement safe.
-# rebuild (static go) + install binary + /etc/shells entry + chsh.
-# /bin/bash stays in /etc/shells throughout: rollback always possible
-# via install/rollback.sh.
+# rebuild (static go) + install cash binary (casu-shell symlink to
+# the same binary, both names indefinitely) + /etc/shells entries +
+# chsh to cash. /bin/bash stays in /etc/shells throughout: rollback
+# always possible via install/rollback.sh (chsh /bin/bash).
 #
-# overrides: CASU_SHELL_BIN, CASU_SHELL_USER, GO_VERSION.
+# overrides: CASU_SHELL_BIN (the cash path), CASU_SHELL_USER,
+# GO_VERSION.
 # flags: --no-chsh (build+install+shells only, leave login shell).
 set -eu
 
@@ -14,10 +16,11 @@ repo_dir=$(dirname -- "$script_dir")
 if [ -n "${CASU_SHELL_BIN:-}" ]; then
   bin=$CASU_SHELL_BIN
 elif [ -d /home/hatch ]; then
-  bin=/home/hatch/.local/bin/casu-shell
+  bin=/home/hatch/.local/bin/cash
 else
-  bin=$HOME/.local/bin/casu-shell
+  bin=$HOME/.local/bin/cash
 fi
+alias_bin=$(dirname -- "$bin")/casu-shell
 
 if [ -n "${CASU_SHELL_USER:-}" ]; then
   target_user=$CASU_SHELL_USER
@@ -75,13 +78,14 @@ echo "reinstall: using $go_bin ($("$go_bin" version))"
 
 # --- build static + install ---
 mkdir -p "$(dirname -- "$bin")"
-tmp_bin=$(mktemp "$(dirname -- "$bin")/.casu-shell.XXXXXX")
+tmp_bin=$(mktemp "$(dirname -- "$bin")/.cash.XXXXXX")
 trap 'rm -f "$tmp_bin"' EXIT
 (cd "$repo_dir" && CGO_ENABLED=0 "$go_bin" build -trimpath -ldflags '-s -w' -o "$tmp_bin" .)
 chmod 0755 "$tmp_bin"
 mv "$tmp_bin" "$bin"
 trap - EXIT
-echo "reinstall: installed $bin"
+ln -sf "$bin" "$alias_bin"
+echo "reinstall: installed $bin (casu-shell -> cash: $alias_bin)"
 
 # --- /etc/shells entry (keep /bin/bash) ---
 ensure_shells_entry() {
@@ -101,6 +105,7 @@ ensure_shells_entry() {
 }
 [ -x /bin/bash ] && ensure_shells_entry /bin/bash
 ensure_shells_entry "$bin"
+ensure_shells_entry "$alias_bin"
 
 # --- chsh ---
 current_shell=$(awk -F: -v u="$target_user" '$1==u{print $7}' /etc/passwd)
@@ -130,7 +135,7 @@ bin_dir=$(dirname -- "$bin")
 for shim in git ssh rm scp rsync; do
   ln -sf "$bin" "$bin_dir/$shim"
 done
-echo "reinstall: shims git/ssh/rm/scp/rsync -> $bin in $bin_dir"
+echo "reinstall: shims git/ssh/rm/scp/rsync -> cash ($bin) in $bin_dir"
 bash_env_dir="${HOME:-/home/hatch}/.config/casu-shell"
 mkdir -p "$bash_env_dir"
 cp "$script_dir/bash-env.sh" "$bash_env_dir/bash-env.sh"
