@@ -70,6 +70,23 @@ if [ -x "$bin" ]; then
 1" ] && ok=0 || ok=1
   check smoke-pipeline $ok "stdout=[$out]"
 
+  # phase 6: same, fresh session with no orient receipt: pipeline
+  # stdout still clean (prompt defers, never injects into it)
+  smoke_dir=$(mktemp -d /tmp/cash-doctor.XXXXXX)
+  out=$(CASU_SHELL_ORIENT= CASU_SHELL_SESSION_ID="doctor-smoke-$$" \
+    CASU_SHELL_ORIENT_SESSION_DIR="$smoke_dir" \
+    "$bin" -c 'echo a; echo b | count' 2>/dev/null)
+  [ "$out" = "a
+1" ] && ok=0 || ok=1
+  check smoke-pipeline-no-receipt $ok "stdout=[$out]"
+  # and the deferred prompt lands on the next plain command
+  out=$(CASU_SHELL_ORIENT= CASU_SHELL_SESSION_ID="doctor-smoke-$$" \
+    CASU_SHELL_ORIENT_SESSION_DIR="$smoke_dir" \
+    "$bin" -c 'ls /' 2>/dev/null)
+  rm -rf "$smoke_dir"
+  case "$out" in *'run: casu orient'*) ok=0 ;; *) ok=1 ;; esac
+  check smoke-orient-deferred $ok "next plain command carries prompt"
+
   # refusal: red doctor state file, deny envelope on stdout, exit 126
   state=$(mktemp /tmp/casu-shell-red.XXXXXX.json)
   printf '{"doctor":"red","tx":"none"}' > "$state"

@@ -147,3 +147,77 @@ func TestCashBashAliasRouting(t *testing.T) {
 		t.Fatalf("command bash bypass code=%d stdout=%q", code, out)
 	}
 }
+
+// phase 6: pipeline/structured/redirected stdout never carries
+// the orient prompt; it defers to the next plain command in the
+// session. doctor smoke shape passes with no receipt.
+func TestCashOrientPipelineDeferral(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "alpha.txt"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(dir, "data.json"), []byte("[1,2,3]\n"), 0o644)
+	t.Setenv("CASU_SHELL_ORIENT", "")
+	t.Setenv("CASU_SHELL_ORIENT_MARKER", filepath.Join(dir, "marker"))
+	t.Setenv("CASU_SHELL_LOG", filepath.Join(dir, "log.jsonl"))
+	t.Setenv("CASU_SHELL_STATE_FILE", "")
+	newShell := func() (*shell, *bytes.Buffer) {
+		var out, errb bytes.Buffer
+		sh := &shell{stdout: &out, stderr: &errb, doctor: "ok", tx: "open",
+			orientInject: true}
+		sh.ensureInit()
+		return sh, &out
+	}
+	// doctor smoke-pipeline shape, no receipt: exact data out
+	sh, out := newShell()
+	if code := sh.runLine("echo a; echo b | count"); code != 0 || out.String() != "a\n1\n" {
+		t.Fatalf("smoke-pipeline code=%d stdout=%q", code, out.String())
+	}
+	out.Reset()
+	sh.runLine("ls " + dir)
+	if !strings.HasPrefix(out.String(), orientPrompt) {
+		t.Fatalf("prompt not deferred to next plain: %q", out.String())
+	}
+	// plain command, structured-object output (cat x.json enriches
+	// to json-kind objects, rendered tab-joined): clean + defer
+	sh, out = newShell()
+	sh.runLine("cat " + filepath.Join(dir, "data.json"))
+	if out.String() != "1\n2\n3\n" || sh.orientShown {
+		t.Fatalf("structured plain polluted/consumed: %q shown=%v", out.String(), sh.orientShown)
+	}
+	out.Reset()
+	sh.runLine("ls " + dir)
+	if !strings.HasPrefix(out.String(), orientPrompt) {
+		t.Fatalf("prompt not deferred after json: %q", out.String())
+	}
+	// stdout redirect: clean + defer, file gets data only
+	sh, out = newShell()
+	target := filepath.Join(dir, "out.txt")
+	sh.runLine("ls " + dir + " > " + target)
+	b, _ := os.ReadFile(target)
+	if strings.Contains(out.String(), "casu orient") || strings.Contains(string(b), "casu orient") || sh.orientShown {
+		t.Fatalf("redirect polluted: stdout=%q file=%q shown=%v", out.String(), b, sh.orientShown)
+	}
+	out.Reset()
+	sh.runLine("ls " + dir)
+	if !strings.HasPrefix(out.String(), orientPrompt) {
+		t.Fatalf("prompt not deferred after redirect: %q", out.String())
+	}
+	// pipeline nested in compound: whole invocation defers,
+	// no mid-script prompt between commands
+	sh, out = newShell()
+	sh.runLine("ls " + dir + " | count; ls " + dir)
+	if strings.Contains(out.String(), "casu orient") {
+		t.Fatalf("mid-script prompt injected: %q", out.String())
+	}
+	out.Reset()
+	sh.runLine("ls " + dir)
+	if !strings.HasPrefix(out.String(), orientPrompt) {
+		t.Fatalf("prompt not deferred after compound: %q", out.String())
+	}
+	// quoted pipe is not a pipeline: plain command still eligible
+	sh, out = newShell()
+	os.WriteFile(filepath.Join(dir, "pipe.txt"), []byte("a|b\n"), 0o644)
+	sh.runLine("cat " + filepath.Join(dir, "pipe.txt"))
+	if !strings.HasPrefix(out.String(), orientPrompt) {
+		t.Fatalf("quoted-pipe plain command not eligible: %q", out.String())
+	}
+}

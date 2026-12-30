@@ -33,7 +33,7 @@ install/doctor.sh      # cash/casu-shell names, shells/passwd, version/help, shi
 install/rollback.sh    # restore /bin/bash login shell, one chsh (binaries/shims/shells entries kept, harmless)
 ```
 
-orient prompt: receipt scope is the shell session / agent instance, not the day — repeats each new session until `casu orient` runs in that session (receipt on run, never on show; trivial commands neither trigger nor consume). session id: `CASU_SHELL_SESSION_ID` (exported to children), else `JARVIS_SESSION_ID` (runtime per-agent-instance; subagents fresh each), else generated per shell process. receipt `~/.cache/casu-shell/orient-sessions/<sha256(session id)>`; `casu orient` writes it directly too, so the bash/shim path orients the same session. interactive = stderr before first non-trivial command; non-interactive = injected into first non-trivial command's buffered stdout (json gets an `orient_prompt` envelope field). `CASU_SHELL_ORIENT=0` dismisses. test flag `CASU_SHELL_LAUNCH_STDOUT=1`: launch banner on stdout at session start (interactive + `-c`, empty command included), suppressing the duplicate orient prompt that session; default off.
+orient prompt: receipt scope is the shell session / agent instance, not the day — repeats each new session until `casu orient` runs in that session (receipt on run, never on show; trivial commands neither trigger nor consume). session id: `CASU_SHELL_SESSION_ID` (exported to children), else `JARVIS_SESSION_ID` (runtime per-agent-instance; subagents fresh each), else generated per shell process. receipt `~/.cache/casu-shell/orient-sessions/<sha256(session id)>`; `casu orient` writes it directly too, so the bash/shim path orients the same session. interactive = stderr before first non-trivial command; non-interactive = injected into first eligible plain command's buffered stdout (phase 6: never into pipeline/structured/json stdout, no envelope wrapping; deferred to the next plain command, so `ls | json` parses clean in a fresh session and doctor smoke-pipeline passes with or without a receipt). `CASU_SHELL_ORIENT=0` dismisses. test flag `CASU_SHELL_LAUNCH_STDOUT=1`: launch banner on stdout at session start (interactive + `-c`, empty command included), suppressing the duplicate orient prompt that session; default off.
 
 exec.pre veto (spec tx-lifecycle): shell-cheap bindings evaluate before a state-changing command runs — orient-receipt, doctor-ok, destructive-verify, transition table. deny prevents execution (redirect targets untouched), structured envelope `{decision:"deny",binding,reason,remedy,doc,exit:126}` on stdout, concise refusal on stderr, firing recorded. allow is silent. same protocol via `casu lifecycle exec-pre`.
 
@@ -46,7 +46,7 @@ context; `friction list [--limit n]|count|review` reads it back
 `CASU_SHELL_DOGFOOD`. casu side: `casu friction list|count|review`,
 counts + weekly review-due in doctor/dashboard.
 
-## cash phases 1-4 (bash argument parity + cash binary + bash alias, docs/cash.md)
+## cash phases 1-4, 6 (bash argument parity + cash binary + bash alias + orient pipeline, docs/cash.md)
 
 binary is `cash` (`~/.local/bin/cash`, login shell); `casu-shell`
 is a symlink to the same binary and both names work indefinitely

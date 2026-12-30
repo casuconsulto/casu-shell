@@ -132,6 +132,9 @@ func TestOrientInjectStdout(t *testing.T) {
 	}
 }
 
+// phase 6: ls | json first command in a fresh session parses as
+// bare json (no prompt, no envelope), prompt defers to the next
+// plain command; with a receipt, both stay clean.
 func TestOrientInjectJSONEnvelope(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "alpha.txt"), []byte("x"), 0o644)
@@ -143,38 +146,46 @@ func TestOrientInjectJSONEnvelope(t *testing.T) {
 	sh := &shell{stdout: &out, stderr: &errb, doctor: "ok", tx: "open",
 		orientInject: true}
 	sh.ensureInit()
-	// structured pipeline: valid json envelope, orient_prompt field
 	if code := sh.runLine("ls " + dir + " | json"); code != 0 {
 		t.Fatalf("ls|json exit %d stderr %q", code, errb.String())
 	}
-	var env struct {
-		OrientPrompt string           `json:"orient_prompt"`
-		Data         []map[string]any `json:"data"`
-	}
-	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
-		t.Fatalf("envelope not valid json: %v %q", err, out.String())
-	}
-	if !strings.Contains(env.OrientPrompt, "run: casu orient") {
-		t.Fatalf("orient_prompt field wrong: %q", env.OrientPrompt)
+	var bare []map[string]any
+	if err := json.Unmarshal(out.Bytes(), &bare); err != nil {
+		t.Fatalf("pipeline json not bare/clean: %v %q", err, out.String())
 	}
 	found := false
-	for _, o := range env.Data {
+	for _, o := range bare {
 		if o["name"] == "alpha.txt" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("data lost in envelope: %q", out.String())
+		t.Fatalf("data lost: %q", out.String())
 	}
-	// after orient runs (marker), json is bare again
+	if strings.Contains(out.String(), "casu orient") || sh.orientShown {
+		t.Fatalf("prompt consumed by pipeline: %q shown=%v", out.String(), sh.orientShown)
+	}
+	// next plain command gets the prompt
+	out.Reset()
+	if code := sh.runLine("ls " + dir); code != 0 {
+		t.Fatalf("plain ls exit %d", code)
+	}
+	if !strings.HasPrefix(out.String(), orientPrompt) {
+		t.Fatalf("deferred prompt missing on next plain: %q", out.String())
+	}
+	// after orient runs (marker), json and plain are bare again
 	sh.markOrientRun()
 	out.Reset()
 	sh2 := &shell{stdout: &out, stderr: &errb, orientInject: true}
 	sh2.ensureInit()
 	sh2.runLine("ls " + dir + " | json")
-	var bare []map[string]any
 	if err := json.Unmarshal(out.Bytes(), &bare); err != nil {
 		t.Fatalf("post-orient json wrapped: %v %q", err, out.String())
+	}
+	out.Reset()
+	sh2.runLine("ls " + dir)
+	if strings.Contains(out.String(), "casu orient") {
+		t.Fatalf("post-orient plain re-prompted: %q", out.String())
 	}
 }
 

@@ -764,9 +764,11 @@ invocation only:
 $- reflects current flags. set -o lists options, set +o lists them
 as set commands. unknown flag/option: stderr, exit 2 at invocation.
 -c contract: zero stdout pollution; stderr only refusals/errors
-(sole exception: orient prompt into first non-trivial command's
-stdout until casu orient runs in the session; CASU_SHELL_ORIENT=0
-dismisses). gate at invocation, never mid-script.
+(sole exception: orient prompt into first eligible plain
+command's stdout until casu orient runs in the session; never
+into pipeline/structured stdout, deferred to next plain command;
+CASU_SHELL_ORIENT=0 dismisses). gate at invocation, never
+mid-script.
 `
 }
 

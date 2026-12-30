@@ -37,7 +37,11 @@ import (
 // script, piped stdin): agent exec harnesses surface stdout as the
 // command result and stderr is easily missed, so the first
 // non-trivial command's stdout is buffered and the prompt prepended
-// to it; json output gets an envelope field instead of corruption.
+// to it. phase 6 (docs/cash.md section 6): pipeline or structured
+// (json) stdout is data another program consumes, so injection
+// skips it entirely -- no prompt text, no envelope wrapping -- and
+// defers to the next eligible plain command (next invocation in
+// the session; never mid-script).
 // dismissible via CASU_SHELL_ORIENT=0, recorded.
 const orientPrompt = "casu-shell: to orient yourself to what you need to do, run: casu orient\n" +
 	"casu-shell: repeats each new session until casu orient runs in this session; CASU_SHELL_ORIENT=0 dismisses\n"
@@ -228,49 +232,163 @@ func (sh *shell) maybeOrientPrompt(line string) bool {
 	return true
 }
 
-// injectOrientOutput prepends the prompt to buffered stdout. json
-// output (structured pipelines, e.g. `ls | json`) is wrapped in an
-// envelope carrying orient_prompt, never corrupted with raw text.
-func injectOrientOutput(out string) string {
+// isDenyEnvelope: exec.pre veto envelope already carries the
+// reason (incl. run casu orient); emitting it clean counts as
+// the prompt shown for this session.
+func isDenyEnvelope(out string) bool {
+	var parsed any
+	if json.Unmarshal([]byte(strings.TrimSpace(out)), &parsed) != nil {
+		return false
+	}
+	m, ok := parsed.(map[string]any)
+	return ok && m["decision"] == "deny"
+}
+
+// isStructuredJSONOutput: whole stdout is one json array/object,
+// i.e. data a consumer parses (ls | json, cat x.json, --json).
+func isStructuredJSONOutput(out string) bool {
 	trimmed := strings.TrimSpace(out)
-	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
-		var parsed any
-		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
-			// exec.pre veto envelope already carries the reason
-			// (incl. run casu orient); never nest it.
-			if m, ok := parsed.(map[string]any); ok && m["decision"] == "deny" {
-				return out
+	if !strings.HasPrefix(trimmed, "[") && !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var parsed any
+	if json.Unmarshal([]byte(trimmed), &parsed) != nil {
+		return false
+	}
+	switch parsed.(type) {
+	case []any, map[string]any:
+		return true
+	}
+	return false
+}
+
+// orientEligible: syntactic phase-6 gate. a pipeline anywhere in
+// the invocation (outside a function definition, which does not
+// run), a background job, stdout redirected away, a structured
+// object builtin (json/count/where), or eval/source/exec (script
+// stdout, gate at invocation never mid-script) makes the whole
+// invocation ineligible: prompt defers, stdout stays clean.
+// parse failure defers too; the real run reports the syntax error
+// unpolluted.
+func (sh *shell) orientEligible(line string) bool {
+	prog, err := parseProgramOpts(line, sh)
+	if err != nil {
+		return false
+	}
+	return nodeOrientEligible(prog)
+}
+
+func nodeOrientEligible(n node) bool {
+	switch v := n.(type) {
+	case *pipeNode, *bgNode:
+		return false
+	case *funcDefNode:
+		return true // body does not run at definition
+	case *simpleNode:
+		if _, ok := v.redir[">"]; ok {
+			return false
+		}
+		if _, ok := v.redir[">>"]; ok {
+			return false
+		}
+		if v.stdoutToErr {
+			return false
+		}
+		for _, w := range v.words {
+			if k, _, ok := rawAssignment(w); ok && validName(k) {
+				continue
 			}
-			switch parsed.(type) {
-			case []any, map[string]any:
-				b, err := json.Marshal(map[string]any{
-					"orient_prompt": strings.TrimSpace(orientPrompt),
-					"data":          parsed,
-				})
-				if err == nil {
-					return string(b) + "\n"
-				}
+			switch filepath.Base(strings.Trim(w, "'\"")) {
+			case "json", "count", "where", "eval", "source", ".", "exec":
+				return false
+			}
+			break
+		}
+		return true
+	case *redirNode:
+		if _, ok := v.redir[">"]; ok {
+			return false
+		}
+		if _, ok := v.redir[">>"]; ok {
+			return false
+		}
+		if v.stdoutToErr {
+			return false
+		}
+		return nodeOrientEligible(v.body)
+	case *listNode:
+		for _, item := range v.items {
+			if !nodeOrientEligible(item) {
+				return false
+			}
+		}
+	case *andOrNode:
+		if !nodeOrientEligible(v.first) {
+			return false
+		}
+		for _, r := range v.rest {
+			if !nodeOrientEligible(r.n) {
+				return false
+			}
+		}
+	case *negNode:
+		return nodeOrientEligible(v.body)
+	case *subshellNode:
+		return nodeOrientEligible(v.body)
+	case *groupNode:
+		return nodeOrientEligible(v.body)
+	case *ifNode:
+		return nodeOrientEligible(v.cond) && nodeOrientEligible(v.then) &&
+			(v.els == nil || nodeOrientEligible(v.els))
+	case *forNode:
+		return nodeOrientEligible(v.body)
+	case *whileNode:
+		return nodeOrientEligible(v.cond) && nodeOrientEligible(v.body)
+	case *arithForNode:
+		return nodeOrientEligible(v.body)
+	case *caseNode:
+		for _, arm := range v.arms {
+			if arm.body != nil && !nodeOrientEligible(arm.body) {
+				return false
 			}
 		}
 	}
-	return orientPrompt + out
+	return true
 }
 
-// runLineOrientInject buffers the first non-trivial top-level
-// non-interactive line's stdout and injects the prompt into it.
-// returns handled=false when no injection is due.
+// runLineOrientInject buffers the first eligible non-trivial
+// top-level non-interactive invocation's stdout and prepends the
+// prompt. pipeline/structured stdout (phase 6) runs clean and
+// unshown, deferring the prompt to the next eligible plain
+// command. returns handled=false when no injection is due or
+// the invocation is ineligible (caller runs it normally).
 func (sh *shell) runLineOrientInject(line string) (int, bool) {
 	if sh.interactive || !sh.orientInject || sh.depth != 0 || !sh.orientDue(line) {
 		return 0, false
 	}
-	sh.orientShown = true
-	sh.recordOrientPrompt("stdout-inject")
+	if !sh.orientEligible(line) {
+		return 0, false
+	}
 	sh.ensureInit()
+	sh.emitStructured = false
 	saved := sh.stdout
 	var buf bytes.Buffer
 	sh.stdout = &buf
 	code := sh.runLineInner(line)
 	sh.stdout = saved
-	fmt.Fprint(saved, injectOrientOutput(buf.String()))
+	out := buf.String()
+	switch {
+	case isDenyEnvelope(out):
+		sh.orientShown = true
+		sh.recordOrientPrompt("stdout-inject")
+		fmt.Fprint(saved, out)
+	case isStructuredJSONOutput(out) || sh.emitStructured:
+		// structured data: clean, unshown, defer to next plain
+		fmt.Fprint(saved, out)
+	default:
+		sh.orientShown = true
+		sh.recordOrientPrompt("stdout-inject")
+		fmt.Fprint(saved, orientPrompt+out)
+	}
 	return code, true
 }

@@ -643,6 +643,7 @@ type shell struct {
 	lastCmdExit       int
 	orientShown       bool
 	orientInject      bool // non-interactive entry: prompt into stdout
+	emitStructured    bool // json-kind object output emitted (phase 6)
 	session           string
 	orientDoneSession bool // casu orient ran in this session
 	launchBannerShown bool // CASU_SHELL_LAUNCH_STDOUT banner printed
@@ -1248,6 +1249,10 @@ func (sh *shell) execCmdRedirected(cmd *command, in value) (value, int) {
 }
 
 func (sh *shell) emit(cmd *command, out value) {
+	if out.kind == "json" && out.objects != nil {
+		// structured-object output: orient prompt defers (phase 6)
+		sh.emitStructured = true
+	}
 	text := out.render()
 	if target, ok := cmd.redirect[">"]; ok {
 		os.WriteFile(target, []byte(text), 0o644)
@@ -1667,9 +1672,32 @@ func doctorCheck() int {
 	ver, verErr := exec.Command(cashPath, "--version").Output()
 	check("version-cash", verErr == nil && strings.HasPrefix(string(ver), "cash"),
 		fmt.Sprintf("--version=%q", strings.TrimSpace(string(ver))))
+	// rc alias (phase 4): install creates it if absent
+	rcPath := filepath.Join(effectiveHome(), ".casu-shellrc")
+	if v := os.Getenv("CASU_SHELL_RC"); v != "" {
+		rcPath = v
+	}
+	rcBytes, rcErr := os.ReadFile(rcPath)
+	check("alias-bash-cash", rcErr == nil &&
+		strings.Contains(string(rcBytes), "\nalias bash=cash\n") ||
+		strings.HasPrefix(string(rcBytes), "alias bash=cash\n"),
+		rcPath+" contains alias bash=cash")
 	// smoke: -c stdout must be exactly the command output
 	out, err := exec.Command(cashPath, "-c", "echo casu-shell-ok").Output()
 	check("smoke-c", err == nil && string(out) == "casu-shell-ok\n", fmt.Sprintf("stdout=%q", string(out)))
+	// smoke-pipeline (phase 6): fresh session, no orient receipt,
+	// pipeline stdout still exactly the data; prompt defers
+	smokeDir, _ := os.MkdirTemp("", "cash-doctor-")
+	defer os.RemoveAll(smokeDir)
+	smokeEnv := append(os.Environ(),
+		"CASU_SHELL_ORIENT=",
+		fmt.Sprintf("CASU_SHELL_SESSION_ID=doctor-smoke-%d", os.Getpid()),
+		"CASU_SHELL_ORIENT_SESSION_DIR="+smokeDir)
+	pipeCmd := exec.Command(cashPath, "-c", "echo a; echo b | count")
+	pipeCmd.Env = smokeEnv
+	out, err = pipeCmd.Output()
+	check("smoke-pipeline", err == nil && string(out) == "a\n1\n",
+		fmt.Sprintf("stdout=%q", string(out)))
 	if fail > 0 {
 		return 1
 	}
