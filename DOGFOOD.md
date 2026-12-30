@@ -77,3 +77,8 @@ entry format:
 ## 2026-12-29T22:50:46Z [open] launch banner stdout test: fresh agent mentioned banner twice, did not run casu orient, finished task; exec.pre injection agent did run orient
 - last: `(none this session)` (class none, exit 0, cwd /home/hatch/workspace/casu-shell)
 - doctor: ok · tx: open
+
+## 2026-12-30T03:09:56Z [open] install doctor smoke-pipeline FAILs when session has no orient receipt: orient prompt injected into pipeline stdout
+- last: `(none this session)` (class none, exit 0, cwd /home/hatch/workspace/casu-shell)
+- doctor: ok · tx: open
+- note: breaks doctor.sh -c cleanliness expectation; doctor should set CASU_SHELL_ORIENT=0 or injection should skip pipelines (found during retention wiring dec 29)
