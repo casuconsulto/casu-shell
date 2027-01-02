@@ -218,6 +218,8 @@ func classify(cmd *command) string {
 	switch {
 	case base == "git" && gitSubcommand(a) == "push":
 		return "git-push"
+	case base == "git" && gitWriteSubcommand(gitSubcommand(a)):
+		return "write"
 	case base == "ssh" || base == "scp" || base == "rsync":
 		return "ssh"
 	case strings.Contains(a[0], "driver") || a[0] == "deploy":
@@ -264,9 +266,19 @@ func gitStatusPorcelain(a []string) bool {
 	return false
 }
 
+func gitWriteSubcommand(sub string) bool {
+	switch sub {
+	case "add", "commit", "checkout", "switch", "merge", "rebase",
+		"stash", "reset", "rm", "mv", "init", "clone", "fetch",
+		"pull", "tag":
+		return true
+	}
+	return false
+}
+
 func isWriteCmd(s string) bool {
 	switch filepath.Base(s) {
-	case "cp", "mv", "mkdir", "touch", "chmod", "chown", "tee", "dd", "ln":
+	case "cp", "mv", "mkdir", "touch", "chmod", "chown", "tee", "dd", "ln", "sed", "install":
 		return true
 	}
 	return false
@@ -593,6 +605,17 @@ func enrich(cmd *command, out string) value {
 // ---------- recording ----------
 
 func record(entry map[string]any) {
+	// capture-record: history never stores raw commands.
+	if cmd, ok := entry["cmd"].(string); ok {
+		entry["cmd"] = scrubCommandString(cmd)
+	}
+	if evs, ok := entry["events"].([]map[string]any); ok {
+		for _, e := range evs {
+			if c, ok := e["command"].(string); ok {
+				e["command"] = scrubCommandString(c)
+			}
+		}
+	}
 	path := os.Getenv("CASU_SHELL_LOG")
 	if path == "" {
 		path = filepath.Join(effectiveHome(), ".local/share/casu-shell/history.jsonl")
@@ -638,6 +661,10 @@ type shell struct {
 	pendingStdin string
 	lastReadSrc  string
 	// last completed command, for friction entries (friction.go)
+	captureTxID       string
+	captureDirtyDelta []string
+	lastCapture       *captureWriter
+	lastSignal        string
 	lastCmd           string
 	lastClass         string
 	lastCmdExit       int
@@ -1028,7 +1055,36 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 	// builtin, external), restored after — except posix special
 	// builtins, where they persist
 	restore := sh.applyPrefixAssignments(assignments, cmd)
+	sh.lastCapture, sh.lastSignal = nil, ""
+	sh.captureDirtyDelta = nil
+	var dirtyBefore map[string]bool
+	if classifyGloss(cmd.args, cmd.redirect).Enforcement != "free" {
+		dirtyBefore = dirtySnapshot()
+	}
+	doneHeartbeat := make(chan struct{})
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-doneHeartbeat:
+				return
+			case <-t.C:
+				if sh.lastCapture != nil {
+					rec := sh.lastCapture.running()
+					rec["kind"] = "capture-running"
+					rec["cmd"] = strings.Join(cmd.args, " ")
+					rec["session"] = sh.sessionID()
+					record(rec)
+				}
+			}
+		}
+	}()
 	out, code := sh.execCmdRedirected(cmd, in)
+	if dirtyBefore != nil {
+		sh.captureDirtyDelta = dirtyDelta(dirtyBefore, dirtySnapshot())
+	}
+	close(doneHeartbeat)
 	restore()
 	sh.fireHookArgs("exec.post", class, strings.Join(cmd.args, " "), code, cmd.args, cmd.redirect)
 	if code == 0 && isOrientRun(cmd.args) {
@@ -1040,7 +1096,15 @@ func (sh *shell) runSimple(sn *simpleNode, in value) (value, int) {
 	if sh.table != nil {
 		doc = sh.table.Classes[class].Doc
 	}
-	record(map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(cmd.args, " "), "class": class, "verdict": "valid", "doc": doc, "cwd": cwd, "exit": code, "ms": time.Since(start).Milliseconds(), "kind": out.kind, "sha256": hex.EncodeToString(sum[:]), "doctor": sh.doctor, "tx": sh.tx})
+	g := classifyGloss(cmd.args, cmd.redirect)
+	hist := map[string]any{"ts": start.Format(time.RFC3339), "cmd": strings.Join(cmd.args, " "), "class": class, "glossTier": g.Tier, "glossClass": g.Class, "gloss": g.Gloss, "verdict": "valid", "doc": doc, "cwd": cwd, "exit": code, "ms": time.Since(start).Milliseconds(), "kind": out.kind, "sha256": hex.EncodeToString(sum[:]), "doctor": sh.doctor, "tx": sh.tx, "session": sh.sessionID()}
+	if sh.lastCapture != nil {
+		for k, v := range sh.lastCapture.fields(code, sh.lastSignal) {
+			hist[k] = v
+		}
+	}
+	record(hist)
+	sh.forwardCapture(cmd, g, code, sh.lastSignal, time.Since(start))
 	sh.lastExit = code
 	if sh.pipeDepth == 0 {
 		sh.pipeStatus = []int{code}
@@ -1551,10 +1615,13 @@ func (sh *shell) execExternal(cmd *command, in value) (value, int) {
 			c.Stdin = sh.stdin
 		}
 	}
-	var stdout, stderr bytes.Buffer
-	c.Stdout = &stdout
+	retain := os.Getenv("CASU_CAPTURE_RETAIN") == "1"
+	stdout := newCaptureWriter(retain)
+	stderr := newCaptureWriter(retain)
+	sh.lastCapture = stdout
+	c.Stdout = stdout
 	if cmd.mergeErr {
-		c.Stderr = &stdout
+		c.Stderr = stdout
 	} else if target, ok := cmd.redirect["2>"]; ok {
 		f, _ := os.Create(target)
 		if f != nil {
@@ -1568,7 +1635,7 @@ func (sh *shell) execExternal(cmd *command, in value) (value, int) {
 			c.Stderr = f
 		}
 	} else {
-		c.Stderr = &stderr
+		c.Stderr = stderr
 	}
 	err := c.Start()
 	if err == nil {
@@ -1582,8 +1649,8 @@ func (sh *shell) execExternal(cmd *command, in value) (value, int) {
 		}
 		err = c.Wait()
 	}
-	if stderr.Len() > 0 {
-		fmt.Fprint(sh.stderr, stderr.String())
+	if len(stderr.value) > 0 {
+		fmt.Fprint(sh.stderr, string(stderr.value))
 	}
 	code := 0
 	if err != nil {
@@ -1591,6 +1658,7 @@ func (sh *shell) execExternal(cmd *command, in value) (value, int) {
 			code = ee.ExitCode()
 			if code < 0 {
 				if ws, ok := ee.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					sh.lastSignal = ws.Signal().String()
 					code = 128 + int(ws.Signal())
 				} else {
 					code = 1
@@ -1608,13 +1676,13 @@ func (sh *shell) execExternal(cmd *command, in value) (value, int) {
 		}
 	}
 	if !sh.opts.posix {
-		if v, ok := sh.extEnrich(cmd, stdout.String()); ok {
+		if v, ok := sh.extEnrich(cmd, string(stdout.value)); ok {
 			return v, code
 		}
-		return enrich(cmd, stdout.String()), code
+		return enrich(cmd, string(stdout.value)), code
 	}
 	// posix mode: no structured-object enrichment surprises
-	return value{nil, stdout.String(), "text"}, code
+	return value{nil, string(stdout.value), "text"}, code
 }
 
 // doctorCheck verifies cash binary + casu-shell symlink (same

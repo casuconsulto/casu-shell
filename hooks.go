@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -114,23 +113,9 @@ func (sh *shell) fireHookArgs(hook, class, cmd string, exit int, args []string, 
 		}
 		record(rec)
 	}()
-	if hook == "exec.post" && exit == 0 && (class == "git-push" || len(events) > 0) &&
-		os.Getenv("CASU_SHELL_LIFECYCLE") != "0" &&
-		os.Getenv("CASU_SHELL_STATE_FILE") == "" {
-		cwd, _ := os.Getwd()
-		args := append(casuCLI()[1:], "lifecycle", "exec-post",
-			"--cwd", cwd, "--command", cmd, "--exit", "0", "--class", class, "--json")
-		if len(events) > 0 {
-			if b, err := json.Marshal(events); err == nil {
-				args = append(args, "--events", string(b))
-			}
-		}
-		out, err := exec.Command(casuCLI()[0], args...).Output()
-		if err == nil && strings.Contains(string(out), "tx-") &&
-			os.Getenv("CASU_SHELL_VERBOSE") == "1" {
-			fmt.Fprintf(sh.stderr, "casu-shell: lifecycle exec-post %s\n", strings.TrimSpace(string(out)))
-		}
-	}
+	// capture-record: exec-post forwarding (action, file
+	// events, discharge) happens once in forwardCapture.
+
 }
 
 // sessionEndHook (spec casu-progress owner-binding, oz
