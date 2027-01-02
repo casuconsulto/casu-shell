@@ -645,6 +645,8 @@ type shell struct {
 	orientInject      bool // non-interactive entry: prompt into stdout
 	emitStructured    bool // json-kind object output emitted (phase 6)
 	session           string
+	sessionOwned      bool // this process owns the session id (not inherited)
+	txTouched         bool // a casu tx command ran in this session
 	orientDoneSession bool // casu orient ran in this session
 	launchBannerShown bool // CASU_SHELL_LAUNCH_STDOUT banner printed
 	// cash phases 1-2: shared options + execution context
@@ -787,6 +789,10 @@ func (sh *shell) runLine(line string) int {
 func (sh *shell) runLineInner(line string) int {
 	if strings.TrimSpace(line) == "" {
 		return sh.lastExit
+	}
+	if strings.Contains(line, "tx open") || strings.Contains(line, "tx progress") ||
+		strings.Contains(line, "tx do") || strings.Contains(line, "tx turn") {
+		sh.txTouched = true
 	}
 	sh.ensureInit()
 	sh.refreshState()
@@ -1766,6 +1772,12 @@ func runShellMain(argv []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		vars: map[string]string{}, funcs: map[string]node{}, surfaced: map[string]bool{},
 		stdin: stdin}
 	sh.ensureInit()
+	// session ownership: inherited id (agent harness / parent
+	// shell) outlives this process, so exit must not fire
+	// session-end. a generated id means this process IS the
+	// session; its exit ends it (spec owner-binding).
+	sh.sessionOwned = os.Getenv("CASU_SHELL_SESSION_ID") == "" &&
+		os.Getenv("JARVIS_SESSION_ID") == ""
 	// argv[0] forms: -cash/-casu-shell/-bash login; sh = posix
 	// mode (spec'd, no sh symlink installed); cash/casu-shell/bash
 	// are shell mode

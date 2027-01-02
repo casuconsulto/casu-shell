@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -128,6 +129,37 @@ func (sh *shell) fireHookArgs(hook, class, cmd string, exit int, args []string, 
 		if err == nil && strings.Contains(string(out), "tx-") &&
 			os.Getenv("CASU_SHELL_VERBOSE") == "1" {
 			fmt.Fprintf(sh.stderr, "casu-shell: lifecycle exec-post %s\n", strings.TrimSpace(string(out)))
+		}
+	}
+}
+
+// sessionEndHook (spec casu-progress owner-binding, oz
+// 2027-01-02): cash session exit fires session-end for tx
+// bound to that session — evidence reconcile in casu, never
+// silence. only when this process owns the session id and a
+// tx command ran here; inherited sessions outlive the
+// process. opt out CASU_SHELL_SESSION_END=0 or lifecycle=0.
+func (sh *shell) sessionEndHook(code int) {
+	if !sh.sessionOwned || !sh.txTouched ||
+		os.Getenv("CASU_SHELL_SESSION_END") == "0" ||
+		os.Getenv("CASU_SHELL_LIFECYCLE") == "0" ||
+		os.Getenv("CASU_SHELL_STATE_FILE") != "" {
+		return
+	}
+	args := append(casuCLI()[1:], "lifecycle", "session-end",
+		"--session", sh.sessionID(), "--json")
+	if code != 0 {
+		args = append(args, "--orphan")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, casuCLI()[0], args...).Output()
+	if os.Getenv("CASU_SHELL_VERBOSE") == "1" {
+		if err != nil {
+			fmt.Fprintf(sh.stderr, "casu-shell: session-end %v\n", err)
+		} else {
+			fmt.Fprintf(sh.stderr, "casu-shell: session-end %s\n",
+				strings.TrimSpace(string(out)))
 		}
 	}
 }

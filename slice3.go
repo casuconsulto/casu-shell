@@ -584,8 +584,9 @@ func (sh *shell) runExitTrap() int {
 // finish: run EXIT trap, resolve final process exit code.
 func (sh *shell) finish(code int) int {
 	if override := sh.runExitTrap(); override >= 0 {
-		return override
+		code = override
 	}
+	sh.sessionEndHook(code)
 	return code
 }
 
